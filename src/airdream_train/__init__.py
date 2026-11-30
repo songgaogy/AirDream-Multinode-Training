@@ -7,7 +7,7 @@ Importing this package never imports torch or JAX.
 
 from ._signature import GENERATOR, MAINTAINER
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 __maintainer__ = MAINTAINER
 __all__ = ["GENERATOR", "MAINTAINER", "__version__"]
 

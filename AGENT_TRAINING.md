@@ -81,7 +81,7 @@ For the relocatable environment, use a standalone Python with the project depend
 
 Run `airdream-train init smoke --preset tarsamples-torch`, then enter `smoke`. Set `[data].archive_root` and `[checkpoint].destination` to new directories under `/data/$USER`. Generate the toy archive shards and index with `python make_shards.py`. Run `airdream-train local --updates 2 --checkpoint-every 1`, then copy `shards/*.tar` unchanged into the configured archive root. Run `plan` and `package` as above. Submit with `--updates 2`, verify the final checkpoint using `status --job <jobid> --verify-objects`, and submit again with `--resume-latest --updates 3`. In the second attempt, each node should report update 3 as its first update.
 
-On Dec 1, 2026, PyTorch and JAX HSDP each completed 40 updates with the AirDream fixture on gpu05 and gpu06, two GPUs per node (jobs 41252 and 41253). Both runs reported `NET/IB/GDRDMA`, published generation 40, and verified through `airdream-train status` and Slurm. PyTorch job 41254 restored generation 40 in a fresh allocation and committed generation 42.
+On Dec 1, 2026, PyTorch and JAX HSDP each completed 40 updates with the AirDream fixture on gpu05 and gpu06, two GPUs per node (jobs 41252 and 41253). Both runs reported `NET/IB/GDRDMA`, published generation 40, and verified through `airdream-train status` and Slurm. PyTorch job 41254 restored generation 40 in a fresh allocation and committed generation 42. Job 41256 resumed from generation 42 and committed generation 44 in 47 s of wall time.
 
 Contents of `run.toml` (every example is fully commented):
 
@@ -140,6 +140,7 @@ These apply whether or not you use the package.
    - Training state takes about 16 bytes per parameter.
    - Use DDP up to about 1 B parameters on 40 GB GPUs.
    - Above that, use HSDP: shard within the node over NVLink and replicate across nodes.
+   - The JAX backend's HSDP stores sharded state but gathers the full fp32 parameters once per update, so full parameters and gradients must still fit on one GPU. For larger JAX models, supply a `param_spec` and gather per layer in your model.
 10. **NCCL.**
     - Source `/etc/profile.d/nccl-cluster.sh` on every node.
     - Do not override `NCCL_IB_HCA`, `NCCL_ALGO` or `NCCL_PROTO`.

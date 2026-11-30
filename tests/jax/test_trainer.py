@@ -124,6 +124,19 @@ def test_metrics_are_read_one_interval_late() -> None:
         trainer.close()
 
 
+def test_short_run_reports_metrics_at_the_boundary() -> None:
+    trainer = _trainer(1, "ddp", metrics_interval=10)
+    try:
+        for update in range(3):  # fewer updates than one interval
+            trainer.step(update)
+        assert trainer.metrics() == {}
+        trainer.boundary()
+        tail = trainer.metrics()
+        assert tail["update"] == 2 and isinstance(tail["loss"], float) and tail["rows"] > 0
+    finally:
+        trainer.close()
+
+
 def test_adamw_matches_numpy() -> None:
     optimizer = adamw(1e-2, weight_decay=0.1, decay_mask=lambda params: {"a": True, "b": False})
     params = {"a": jnp.asarray([1.0, -2.0, 3.0]), "b": jnp.asarray([0.5])}

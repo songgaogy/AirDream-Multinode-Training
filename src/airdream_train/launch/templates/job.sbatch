@@ -215,7 +215,7 @@ read -r AIRDREAM_STOP_TOKEN _ < <(head -c 32 /dev/urandom | sha256sum)
 export AIRDREAM_STOP_TOKEN
 
 srun --nodes="$nodes" --ntasks="$nodes" --ntasks-per-node=1 --cpus-per-task="$SLURM_CPUS_PER_TASK" \
-    --mem="${training_memory_mib}M" --gpus-per-task="$gpus" --cpu-bind=cores --exact --kill-on-bad-exit=1 --chdir=/ \
+    --mem="${training_memory_mib}M" --gpus-per-task="$gpus" --cpu-bind=cores --exact --overlap --kill-on-bad-exit=1 --chdir=/ \
     /bin/bash --noprofile --norc -c '
 set -euo pipefail
 umask 077

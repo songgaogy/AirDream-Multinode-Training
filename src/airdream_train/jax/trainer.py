@@ -400,13 +400,16 @@ class _LateMetrics:
         self.interval = interval
         self.skipped = 0
         self._saved: tuple | None = None
+        self._tail: tuple | None = None  # the newest update, so a short run still reports at flush
         self._inflight: Future | None = None
         self._latest: dict[str, Any] = {}
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jax-metrics")
 
     def submit(self, update: int, device: Mapping[str, jax.Array], host: Mapping[str, Any]) -> None:
+        self._tail = (update, device, dict(host))
         if (update + 1) % self.interval:
             return
+        self._tail = None
         saved, self._saved = self._saved, (update, device, dict(host))
         if saved is None:
             return
@@ -424,6 +427,9 @@ class _LateMetrics:
         saved, self._saved = self._saved, None
         if saved is not None:
             self._read(saved)
+        tail, self._tail = self._tail, None
+        if tail is not None:
+            self._read(tail)
 
     def reset(self) -> None:
         self.flush()

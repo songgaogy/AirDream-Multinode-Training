@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "airdream-train"
-version = "0.2.0"
+version = "0.2.1"
 description = "Multi-node training template for the AirDream GPU cluster: Ceph -> scratch -> RAM -> GPU input pipeline, checkpointing, resume and launch"
 readme = "README.md"
 license = { text = "MIT" }
