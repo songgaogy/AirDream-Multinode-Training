@@ -55,10 +55,10 @@ def test_plan_rejects_rule_violations(tmp_path):
     shutil.copytree(EXAMPLES / "airdream_torch", run)
     text = (run / "run.toml").read_text()
     (run / "run.toml").write_text(text.replace('mem = "720G"', 'mem = "0"').replace('tmp = "1000G"', "")
-                                  .replace('time = "2-00:00:00"', 'time = "4-00:00:00"'))
+                                  .replace('time = "2-00:00:00"', 'time = "11-00:00:00"'))
     result = Cli(run).run("plan")
     assert result.returncode == 1
-    for text in ("never be 0", "tmp is required", "at most 3 days", "Rule check FAILED"):
+    for text in ("never be 0", "tmp is required", "at most 10 days", "Rule check FAILED"):
         assert text in result.stdout, text
 
 

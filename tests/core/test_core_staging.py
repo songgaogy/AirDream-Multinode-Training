@@ -25,6 +25,7 @@ from airdream_train.core.staging import (
     PackInput,
     PackStager,
     PackTransferError,
+    StagingError,
     local_path,
     scratch_path,
 )
@@ -83,6 +84,19 @@ def test_lease_protects_the_least_recently_exhausted_pack(tmp_path):
         path_d = stager.submit(d).result(timeout=3)
         assert path_c.exists() and path_d.exists() and not path_a.exists()
         assert stager.snapshot()["reserved_bytes"] == 2 * a.size
+
+
+def test_preload_blocks_new_reads_and_keeps_exhausted_packs(tmp_path):
+    a, b, other = [make_pack(tmp_path, name)[0] for name in ("a", "b", "other")]
+    with PackStager(tmp_path, tmp_path / "scratch", a.size + b.size, RateController(1, 3_000_000_000)) as stager:
+        stager.preload([a, b])
+        (tmp_path / a.relative_path).unlink()
+        stager.mark_exhausted(a.pack_id)
+        with stager.lease(b.pack_id), pytest.raises(DataBudgetExceeded):
+            stager.reserve_prepared(b.pack_id, 1)
+        assert stager.submit(a).result().is_file()
+        with pytest.raises(StagingError, match="not staged before training"):
+            stager.submit(other)
 
 
 def test_ledger_reserves_inflight_bytes_and_refuses_without_side_effects(tmp_path, monkeypatch):

@@ -67,7 +67,8 @@ def test_user_is_expanded_in_paths(tmp_path):
         ({'mem = "720G"': 'mem = "0G"'}, "never be 0"),
         ({'tmp = "1000G"': ""}, "tmp is required"),
         ({'time = "2-00:00:00"': ""}, "time is required"),
-        ({'time = "2-00:00:00"': 'time = "3-00:00:01"'}, "at most 3 days"),
+        ({"nodes = 3": "nodes = 1", 'time = "2-00:00:00"': 'time = "3-00:00:01"'}, "at most 3 days"),
+        ({'time = "2-00:00:00"': 'time = "10-00:00:01"'}, "at most 10 days"),
         ({"nodes = 3": "nodes = 7"}, "gpu02-gpu07"),
         ({"exclusive = true": "exclusive = false"}, "whole-node request must set exclusive"),
         ({"gpus_per_node = 8": "gpus_per_node = 4"}, "whole nodes"),
@@ -116,6 +117,18 @@ def test_scratch_plan_splits_tmp(tmp_path):
     assert plan.data_bytes >= (8 + 9 + 2) * 6 * 1024**3
     tight = scratch_plan(_config(tmp_path, **{'tmp = "1000G"': 'tmp = "100G"'}), p95_pack_bytes=6 * 1024**3)
     assert not tight.fits
+
+
+@pytest.mark.parametrize(("nodes", "limit"), [(1, "3-00:00:00"), (2, "10-00:00:00")])
+def test_sbatch_accepts_wall_time_at_the_node_limit(tmp_path, nodes, limit):
+    config = _config(tmp_path, **{"nodes = 3": f"nodes = {nodes}", 'time = "2-00:00:00"': f'time = "{limit}"'})
+    assert f"#SBATCH --time={limit}" in render_sbatch(config)
+
+
+def test_single_node_scratch_plan_includes_full_input(tmp_path):
+    config = _config(tmp_path, **{"nodes = 3": "nodes = 1"})
+    plan = scratch_plan(config, p95_pack_bytes=1 << 30, total_pack_bytes=100 << 30, pack_count=100)
+    assert plan.data_bytes > (100 << 30)
 
 
 def test_sbatch_rendering(tmp_path):
