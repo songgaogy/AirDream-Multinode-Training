@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "airdream-train"
+version = "0.2.0"
+description = "Multi-node training template for the AirDream GPU cluster: Ceph -> scratch -> RAM -> GPU input pipeline, checkpointing, resume and launch"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "AirDream group, Institute for AI Industry Research (AIR), Tsinghua University" }]
+maintainers = [{ name = "AirDream group, Institute for AI Industry Research (AIR), Tsinghua University" }]
+requires-python = ">=3.10,<3.13"
+dependencies = ["numpy>=1.26,<2", "tomli>=2.0; python_version < '3.11'"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Operating System :: POSIX :: Linux",
+]
+
+[project.optional-dependencies]
+airdream = ["av==15.1.0", "pyarrow==19.0.1"]
+torch = ["torch>=2.6"]
+jax = ["jax>=0.6.2,<0.7"]
+dev = ["av==15.1.0", "pyarrow==19.0.1", "pytest>=8.3", "ruff>=0.6"]
+
+[project.scripts]
+airdream-train = "airdream_train.launch.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+airdream_train = ["launch/templates/*", "launch/templates/presets/*/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
