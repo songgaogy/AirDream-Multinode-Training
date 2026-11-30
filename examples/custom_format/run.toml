@@ -1,0 +1,16 @@
+# Maintained by AirDream group, Institute for AI Industry Research (AIR), Tsinghua University.
+# Snippet: select a custom format in any run.toml. The run directory (with my_format.py) is
+# packaged with the code, so "module:Class" is importable on every node.
+
+[data]
+format = "my_format:MyFormat"          # or a registered name: "airdream", "tarsamples"
+archive_root = "/data/$USER/my-dataset/packs"
+
+[data.options]                         # keyword arguments of MyFormat(...)
+width = 16
+member = "rows.f32"
+
+[data.index]
+path = "run-index.rpi"
+builder = "my_format_index:build"      # called as build(path, chunk=, index=, data=, run_dir=) -> index SHA-256
+local_root = "data/packs"              # local mirror of archive_root for `index` and `local`

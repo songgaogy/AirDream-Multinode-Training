@@ -1,0 +1,63 @@
+# Maintained by AirDream group, Institute for AI Industry Research (AIR), Tsinghua University.
+# Frozen production configuration of the AirDream JAX example (3 x 8 A800, HSDP, XLA default autotuning).
+
+[run]
+name = "airdream-jax"                         # run identity: checkpoint directory and Slurm job name
+backend = "jax"
+entry = "train.py:build_training"      # file.py:function in this directory
+seed = 20261129
+
+[slurm]                                # one attempt; submit through lab-submit (never ssh to a node)
+nodes = 3                              # gpu02-gpu07 hold at most 6
+gpus_per_node = 8
+exclusive = true                       # whole nodes (8 GPUs, 152 CPUs) must be exclusive
+cpus_per_task = 152
+mem = "720G"                           # at most 740G, never 0
+tmp = "1000G"                          # local scratch: env + code + packs + checkpoints + caches (see `plan`)
+time = "2-00:00:00"                    # at most 3-00:00:00
+signal_lead_s = 357                    # USR1 this long before the limit: drain, commit, publish
+
+[data]
+format = "airdream"
+archive_root = "/data/AirDream-Dataset"     # Ceph; read only by the stager, never by training
+chunk = 4                              # C: neighbouring anchors per sampled unit (8 units per microbatch)
+window = 8                             # W: packs staged ahead per node
+lookahead = 9                          # L: packs the planner looks ahead
+streams = 2                            # S: concurrent Ceph reads per node
+
+[data.index]
+path = "run-index.rpi"                 # written by `airdream-train index`
+split = "train"
+packs_per_source = 0                   # 0: every pack
+# Local copies of the published catalogs: copy /data/AirDream-Dataset/_metadata/<name>/<sha256>/ (about 16 MB:
+# manifest.json + *.parquet) to catalogs/<name>/ on gpu01. Names and SHA-256 values: /data/AirDream-Dataset/index.json.
+catalogs = [{ manifest = "catalogs/abc_130k_train/manifest.json", sha256 = "04385d5c56ff16bc765d1971307b6dc9e00fcd22a3820d5a61c1239baae596be" }]
+
+[train]
+parallel = "hsdp"                      # "ddp" when replicated state and activations fit 40 GB
+microbatch = 32                        # samples per GPU microbatch
+accumulation = 2                       # microbatches per optimizer update
+updates = 20000                        # the run's last optimizer update
+checkpoint_every = 500
+trace = false                          # true records sample IDs and a state fingerprint (reproducibility)
+
+[checkpoint]
+destination = "/data/$USER/airdream/airdream-jax"   # owned Ceph project: packages, attempts, logs, runs
+keep = 2                               # committed generations kept
+
+[ceph]                                 # shared by staging and checkpoint uploads
+job_cap_bps = 500000000                # administrator-published; raise only with the administrator
+node_cap_bps = 500000000
+
+[jax]                                  # one controller per node drives its 8 GPUs
+deterministic_ops = false              # true forces --xla_gpu_deterministic_ops and skips GEMM autotuning
+metrics_interval = 10                  # updates between late metric reads
+
+[model]                                # ctx.options, read by build_training(ctx)
+profile = "vision"                     # "policy" is the small default
+learning_rate = 1e-4
+weight_decay = 0.01
+compute_dtype = "bfloat16"
+attention = "default"
+bf16_layernorm = false
+checkpointing = "auto"                 # full activation checkpointing for the vision reference

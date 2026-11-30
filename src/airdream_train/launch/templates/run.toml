@@ -1,0 +1,81 @@
+# Maintained by AirDream group, Institute for AI Industry Research (AIR), Tsinghua University.
+# Commented run.toml template of airdream-train. Unknown keys are rejected (except in [model] and
+# [data.options]). `airdream-train plan` checks the cluster rules before anything is submitted.
+# $USER in paths expands to the account running the CLI.
+
+[run]
+name = "my-run"                        # [A-Za-z0-9._-]+; names the Slurm job and the checkpoint run
+backend = "torch"                      # "torch" | "jax"
+entry = "train.py:build_training"      # file.py:function (or module:function) in this directory
+seed = 20261129
+
+[slurm]                                # one attempt; `submit` renders the batch script for lab-submit
+nodes = 3                              # at most 6 (gpu02-gpu07)
+gpus_per_node = 8
+exclusive = true                       # required for whole nodes (8 GPUs, 152 CPUs), forbidden otherwise
+cpus_per_task = 152
+mem = "720G"                           # at most 740G; never 0
+tmp = "1000G"                          # REQUIRED local scratch per node (--tmp); `plan` shows the split
+time = "2-00:00:00"                    # REQUIRED, at most 3-00:00:00
+signal_lead_s = 357                    # USR1 (no B:) this many seconds before the limit
+
+[data]
+format = "airdream"                    # "airdream" | "tarsamples" | "package.module:Class"
+archive_root = "/data/$USER/airdream/packs"   # Ceph; staged to scratch, never read by training
+chunk = 4                              # C: consecutive samples per sampled unit
+# units = 8                            # units per device microbatch (default microbatch / chunk)
+window = 8                             # W: packs staged ahead
+lookahead = 9                          # L: planner lookahead in packs
+streams = 2                            # S: concurrent Ceph reads per node
+# budget = "200G"                      # raise the scratch data budget above the design minimum
+ring_depth = 8                         # shared-memory ring slots per device (> [torch] count_lead + 1)
+# [data.source_shares]                 # relative sampling weight per source
+# abc = 3.0
+
+[data.index]                           # `airdream-train index` writes this file and its receipt
+path = "run-index.rpi"
+split = "train"                        # airdream: "train" | "validation"
+packs_per_source = 0                   # airdream: 0 = every pack
+catalogs = [{ manifest = "catalogs/abc/manifest.json", sha256 = "<pinned sha256 of the manifest>" }]
+# local_root = "data/shards"           # tarsamples: local mirror of archive_root (also used by `local`)
+# source = "default"                   # tarsamples: source name, or "{dir}" for the top directory
+# builder = "my_index:build"           # custom index builder: build(path, chunk=, index=, data=, run_dir=)
+
+# [data.options]                       # keyword arguments of the pack format
+# [data.options.schema]                # tarsamples: the sample layout
+# fields = [{ name = "x", shape = [16], dtype = "float32" }]
+
+[train]
+parallel = "hsdp"                      # "hsdp" | "ddp"
+microbatch = 32                        # samples per device microbatch (multiple of chunk)
+accumulation = 2                       # microbatches per optimizer update
+updates = 20000                        # the run's last optimizer update
+checkpoint_every = 500                 # committed generation every N updates
+trace = false                          # record sample IDs, input digests and the final fingerprint
+
+[checkpoint]
+destination = "/data/$USER/airdream/my-run"   # owned Ceph project: packages, attempts, logs, runs
+keep = 2                               # committed generations kept
+
+[ceph]                                 # shared by staging and checkpoint uploads
+job_cap_bps = 500000000                # published by the administrator; only the administrator raises it
+node_cap_bps = 500000000
+# quiet_p95_ms = 26.88
+
+[torch]                                # backend = "torch": airdream_train.torch.TorchOptions
+precision = "auto"                     # "auto" | "bf16" | "fp32"
+reshard_after_forward = false
+count_lead = 2
+blocking_release = true
+# bucket_cap_mb = 25                   # DDP only
+# gradient_as_bucket_view = true
+# input_fields = ["frames", "actions"] # copy only these fields to the device
+# input_timeout_s = 600
+
+# [jax]                                # backend = "jax"
+# deterministic_ops = false
+# metrics_interval = 10
+# input_timeout_s = 600
+
+[model]                                # free-form: ctx.options of build_training(ctx)
+lr = 1e-4

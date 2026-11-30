@@ -1,0 +1,66 @@
+# Run configuration of the Level 2a example: generic TAR-sample shards with a small PyTorch model.
+# Maintained by AirDream group, Institute for AI Industry Research (AIR), Tsinghua University.
+#
+# `python make_shards.py` writes the shards to the local mirror shards/ and builds the run index;
+# `airdream-train local` trains on gpu01's CPUs from that mirror. For Slurm, copy shards/ to
+# archive_root unchanged, then `airdream-train plan`, `package --publish` and `submit`.
+
+[run]
+name = "tarsamples-torch"
+backend = "torch"
+entry = "train.py:build_training"
+seed = 20261129
+
+[slurm]                                # shared test placement: request only what the run uses
+nodes = 2
+gpus_per_node = 2
+exclusive = false
+cpus_per_task = 16
+mem = "64G"
+tmp = "96G"
+time = "00:15:00"
+signal_lead_s = 120
+
+[data]
+format = "tarsamples"
+archive_root = "/data/$USER/airdream-train-examples/tarsamples"   # copy of shards/ on Ceph
+window = 2
+lookahead = 1
+streams = 2
+chunk = 1                              # independent samples
+units = 8                              # units x chunk = microbatch
+ring_depth = 8
+
+[data.options]                         # TarSampleFormat(schema=...): fields of every sample
+schema = [
+  { name = "x", shape = [16], dtype = "float32" },
+  { name = "y", shape = [4], dtype = "float32" },
+  { name = "mask", shape = [4], dtype = "bool" },
+]
+
+[data.index]
+path = "run-index.rpi"
+local_root = "shards"                  # local mirror of archive_root (indexed and used by `local`)
+source = "default"                     # one source; "{dir}" uses each shard's top directory
+
+[train]
+parallel = "ddp"
+microbatch = 8
+accumulation = 2
+updates = 200
+checkpoint_every = 50
+
+[ceph]
+job_cap_bps = 500000000
+
+[checkpoint]
+destination = "/data/$USER/airdream-train-examples/tarsamples-torch"
+keep = 2
+
+[model]
+width = 64
+depth = 2
+lr = 1e-3
+
+[torch]
+count_lead = 2
