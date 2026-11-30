@@ -14,8 +14,11 @@ Maintained by AirDream group, Institute for AI Industry Research (AIR), Tsinghua
 
 ```bash
 uv venv .venv --python 3.12
+source .venv/bin/activate
 uv pip install -e ".[torch]"        # or ".[jax]"; add "airdream" for LeRobot/AirDream data
 ```
+
+On AirDream, use the [cluster installation instructions](AGENT_TRAINING.md) to select a CUDA 12 build for the compute nodes.
 
 The core (`airdream_train.core`, `.pipeline`, `.datasets`) needs only NumPy. It never imports torch or JAX.
 

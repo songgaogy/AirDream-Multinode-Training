@@ -7,7 +7,7 @@ node's output archive matching its ready receipt and holding ``job-status.txt`` 
 ``exit_code=0``, every node reporting the same committed generation, that manifest matching
 its SHA-256 and naming this attempt and the final update, every object present at its pinned
 size (``verify_objects`` also re-reads and hashes them at the per-node Ceph cap), and Slurm's
-``COMPLETED 0:0`` while ``sacct`` still has the record.
+``COMPLETED 0:0`` while sacct (or the controller, via scontrol) still has the record.
 """
 
 from __future__ import annotations
@@ -62,14 +62,23 @@ def _members(archive: Path, names: set[str]) -> dict[str, bytes]:
     return found
 
 
-def _sacct(job: str, runner: Callable[..., Any] = subprocess.run) -> str | None:
+def _slurm_record(job: str, runner: Callable[..., Any] = subprocess.run) -> str | None:
+    """``"STATE|EXIT"`` from sacct, or from the controller (scontrol) when accounting is disabled."""
     try:
         result = runner(["sacct", "-j", job, "-X", "-n", "-P", "-o", "State,ExitCode"], capture_output=True,
                         text=True, timeout=30)
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip() and "|" in line]
+        if result.returncode == 0 and lines:
+            return lines[0]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        result = runner(["scontrol", "show", "job", "-o", job], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    return lines[0] if result.returncode == 0 and lines else None
+    state = re.search(r"\bJobState=(\S+)", result.stdout)
+    code = re.search(r"\bExitCode=(\S+)", result.stdout)
+    return f"{state[1]}|{code[1]}" if result.returncode == 0 and state and code else None
 
 
 def verify_attempt(attempt: Path, *, verify_objects: bool = False, sacct: bool = True) -> AttemptStatus:
@@ -137,8 +146,8 @@ def verify_attempt(attempt: Path, *, verify_objects: bool = False, sacct: bool =
                         expect(_sha256(path, pacer) == item["sha256"],
                                f"checkpoint object of slot {item['slot']} has another SHA-256")
     if sacct and job.isdigit():
-        record = _sacct(job)
-        status["sacct"] = record
+        record = _slurm_record(job)
+        status["slurm"] = record
         if record is not None:
             expect(record == "COMPLETED|0:0", f"Slurm records {record}")
     status["runs"] = [{key: run.get(key) for key in ("slot", "first_update", "last_update", "stop_update")}
@@ -158,8 +167,8 @@ def format_status(status: AttemptStatus) -> str:
         manifest = status["manifest"]
         out.write(f"  committed generation {manifest['generation']}: {manifest['path']}\n"
                   f"  sha256 {manifest['sha256']}\n")
-    if status.get("sacct"):
-        out.write(f"  sacct {status['sacct']}\n")
+    if status.get("slurm"):
+        out.write(f"  Slurm {status['slurm']}\n")
     if status.ok:
         out.write("  OK: SUCCESS, job-status.txt exit_code=0, node archives and manifest verified\n")
     else:

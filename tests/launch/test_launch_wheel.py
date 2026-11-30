@@ -71,3 +71,13 @@ def test_console_script_and_packaged_presets(installed, tmp_path):
                           check=False)
     assert plan.returncode == 0, plan.stdout + plan.stderr
     assert "#SBATCH --signal=USR1@" in plan.stdout and "Rule check passed" in plan.stdout
+
+
+@pytest.mark.parametrize(("preset", "example"), [("airdream-torch", "airdream_torch"), ("airdream-jax", "airdream_jax"),
+                                                 ("tarsamples-torch", "tarsamples_torch")])
+def test_packaged_presets_equal_the_examples(preset, example):
+    presets = REPO / "src" / "airdream_train" / "launch" / "templates" / "presets" / preset
+    source = REPO / "examples" / example
+    names = sorted(path.relative_to(presets).as_posix() for path in presets.rglob("*")
+                   if path.is_file() and "__pycache__" not in path.parts)
+    assert names and all((source / name).read_bytes() == (presets / name).read_bytes() for name in names), names

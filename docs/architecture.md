@@ -30,7 +30,8 @@ This file is the contract between the subpackages. Change it only together with 
 ```
 src/airdream_train/
   __init__.py, _signature.py       version and watermark (no heavy imports)
-  config.py                        RunConfig loaded from run.toml                       [launch]
+  config.py                        RunConfig loaded from run.toml, cluster-rule check     [launch]
+  context.py                       TrainContext (common fields), JaxTrainContext          [launch]
   core/        framework-free, dataset-agnostic primitives (numpy only)                 [data]
     digest.py      canonical_json, sha256_file, require_sha256
     index.py       Segment, PackRecord, PackSegments, RunIndex, build_index, Assignment, assign_packs
@@ -63,6 +64,14 @@ src/airdream_train/
   jax/         JAX backend                                                               [jax]
     dist.py, feed.py, compile.py, checkpoint.py, trainer.py
   launch/      node supervisor, worker entry, CLI, Slurm template, packaging             [launch]
+    cli.py         airdream-train: init, index, plan, package, submit, local, status
+    node.py        NodeSupervisor (one per node), fit_layout, check_rendezvous
+    worker.py      PyTorch rank / JAX controller loop (claims, checkpoints, NCCL check)
+    package.py     run index, code tree, archives, build_spec, resume_key, publish_package
+    local.py       prepare_local / run_local (one node, CPU devices, local Ceph stand-in)
+    status.py      verify_attempt (SUCCESS, job-status.txt, node archives, manifest digests)
+    control.py     ControlChannel (supervisor-worker JSON lines), atomic control files
+    templates/     job.sbatch (multi-node batch script), run.toml (schema), presets/ (init)
 ```
 
 Every source file starts with:
@@ -266,7 +275,17 @@ local:  airdream-train local = the same node supervisor on one node, N CPU devic
 
 One supervisor per node (`python -m airdream_train.launch.node`): verifies the run spec against the pinned SHA-256, pins CPUs per `core.topology.CpuLayout` (the design layout, or one core per role when a shared grant is too small), starts stager and producer, starts workers (`python -m airdream_train.launch.worker`; PyTorch: one per GPU, JAX: one per node) with ring fds and a control socket (`launch/control.py`), owns SIGUSR1/SIGTERM, agrees the stop update with the other nodes (`core.stop`), publishes checkpoints, fails fast on any child exit and archives the node's output directory. SIGUSR1 reaches the supervisors as a step signal (`--signal=USR1@lead`, never `B:`): they agree a stop update, drain to a committed generation and exit 0. The batch script never starts work outside the two `srun` steps and never uses SSH.
 
-Package layout on Ceph (`[checkpoint] destination`): `packages/<version>/{environment.tar.zst, code.tar.zst, run-spec.json, package.json}`, `attempts/<job>/` (receipts, node output archives, `SUCCESS`, `job-status.txt`), `logs/`, `runs/<name>/{manifests,objects}`. `code.tar.zst` holds the run directory's sources, `run.toml`, the run index and assignment under `.airdream/`, and the library under `lib/`. Success of an attempt is established only by `airdream-train status` (SUCCESS, job-status.txt `exit_code=0`, node archives, one committed manifest naming the attempt and the final update, `sacct` while available).
+Package layout on Ceph (`[checkpoint] destination`): `packages/<version>/{environment.tar.zst, code.tar.zst, run-spec.json, package.json}` (an owned environment archive already on Ceph is referenced, not copied), `attempts/<job>/` (receipts, node output archives, `SUCCESS`, `job-status.txt`), `logs/`, `runs/<name>/manifests/generation-<n:020d>.json` and `runs/<name>/attempts/<job>/generation-<n:020d>/slot-<r>.tar.zst`. `code.tar.zst` holds the run directory's sources, `run.toml`, the run index and assignment under `.airdream/`, and the library under `lib/` (first on `PYTHONPATH`, so the packaged library version runs even if the environment has another). Pinned budgets: `scratch_bytes = --tmp - 1 GiB` (Slurm metadata and bootstrap files), `memory_bytes = --mem - 4 GiB` (the bootstrap step), `pack_bytes = max(budget, (W + L + S) x (p95 pack x 1.10 + 4 MiB))`, `checkpoint_bytes` the remainder after environment, code, caches, outputs and 5% headroom. Success of an attempt is established only by `airdream-train status` (SUCCESS, job-status.txt `exit_code=0`, node archives, one committed manifest naming the attempt and the final update, Slurm `COMPLETED 0:0` from sacct or the controller while available).
+
+Supervisor and worker protocol (JSON lines over one `socketpair` per worker):
+
+- worker -> supervisor: `ready` (model built, generation restored), `first_update` (with the NCCL verdict on multi-node GPU runs), `save` / `saved` (generation `u` captured / written to `<work>/generations/<u>`), `metrics` (local rank 0, every 20 updates), `completed` (last update, metrics, `[train] trace` fingerprint), `error` (traceback; the supervisor fails the node).
+- supervisor -> worker: `committed` (generation `u` is in a committed manifest). A worker blocks before saving generation `u2` until `u1` is committed, so at most one publication is pending.
+- The supervisor commits each update to the producer as soon as every local device acquired it (`NodeProducer.acquired_update`) and keeps recent cursors, so a generation's cursor is exactly the sampler state after update `u`.
+- Publication of generation `u`: each node uploads `slot-<r>.tar.zst` (torch: the node's DCP files; JAX: `slot-<r>/`) under the shared rate cap and writes `attempts/<job>/checkpoint-<u>-slot-<r>.json` (object and cursor); node 0 waits for every slot, commits the manifest (config: `run_spec_sha256`, `resume_key`, backend, update), writes `checkpoint-<u>.json`, keeps `[checkpoint] keep` manifests and deletes older generations' objects; every node then deletes its local generation.
+- Stop: workers claim update `u` from the node's `StopState` before stepping it (PyTorch also when posting its look-ahead counts), so the boundary node 0 agrees after SIGUSR1 or `STOP_REQUESTED` (`agree_stop`: highest claimed + 1) is never crossed and no stop collective runs. Workers then save the last stepped update, wait for its commit and exit 0; a stop before the first update exits 3.
+- Resume (`submit --resume-latest`, `local --resume latest`): only from the run's newest committed manifest, whose `resume_key` (spec without archives, budgets, Ceph caps and generator) must match; node `r` restores every slot object (torch merges them into one directory), the sampler restarts from cursor `r` and the first update is the generation + 1. A run name with committed generations cannot start fresh.
+- Failure: any worker exit before `completed`, a producer or stager error, a publication error or SIGTERM tears down every worker group (TERM, then KILL), closes the producer, publishes the node output archive with the exit status and returns non-zero; `--kill-on-bad-exit=1` ends the other nodes. The last committed generation stays valid.
 
 ## CLI and run.toml
 

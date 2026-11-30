@@ -28,7 +28,7 @@ Prefer the highest level that fits. Do not copy the library's internals into a p
 4. `airdream-train local` runs a CPU smoke test on gpu01 (2 devices, tiny model). Fix everything here, not on whole nodes.
 5. `airdream-train plan` prints the Slurm request, CPU layout, scratch size and Ceph caps, and rejects rule violations.
 6. `airdream-train package`, then `airdream-train submit --dry-run`, then `submit`.
-7. Check the first-update log (NCCL transport check: GDRDMA on every rail, no `NET/Socket`), then `airdream-train status` at the end (`SUCCESS`, manifest digests, `job-status.txt` with `exit_code=0`, `sacct` `COMPLETED 0:0`).
+7. Check for GDRDMA on every cross-node NCCL channel at first update. At the end, use `airdream-train status --verify-objects` to verify `SUCCESS`, the job status, node archives and committed checkpoint. Check promptly for `COMPLETED 0:0` in `sacct` or `scontrol show job <jobid>`.
 
 ## 3. Rules that make it fast (keep them in your own code too)
 
@@ -62,7 +62,7 @@ Full tables with job IDs: `references/measurements.md`. Hardware facts: `referen
 
 ## 5. Verify performance the right way
 
-Measure ceilings first (device replay without per-update sync, host producer into null consumers), then compare paired A-B-B-A blocks of ~15 s, replay vs real input, on the same samples. Exposed input cost `1 − local/replay` < 2% (fail at 5%), throughput ≥ 95% of replay, worst p95 within 3%. A comparison takes 2–4 min of timed work; never 10–15-minute runs. Run reader-only tests as CPU class (GPU-class jobs under 40% GPU average for 30 min are cancelled). Details: `references/testing-protocol.md`.
+Measure ceilings first (device replay without per-update sync, host producer into null consumers), then compare paired A-B-B-A blocks of ~15 s, replay vs real input, on the same samples. Exposed input cost `1 − local/replay` < 2% (fail at 5%), throughput ≥ 95% of replay, worst p95 within 3%. A comparison takes 2–4 min of timed work. Run reader-only tests as CPU class. After 30 minutes of runtime, a GPU-class job is subject to cancellation when its valid weighted 15-minute average is below 40%. See `references/testing-protocol.md`.
 
 ## 6. References
 

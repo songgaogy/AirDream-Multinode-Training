@@ -2,7 +2,7 @@
 
 Maintained by AirDream group, Institute for AI Industry Research (AIR), Tsinghua University.
 
-Read `/etc/cluster/AGENTS_SERVER.md` first. Its rules always apply. This guide explains how to write fast multi-node, multi-GPU training on gpu02–gpu07. The recommended implementation is the `airdream-train` package. Its agent skill is `/etc/cluster/skills/airdream-multinode-training`, and the package lives at `/etc/cluster/airdream-train`.
+Read `/etc/cluster/AGENTS_SERVER.md` first. This guide covers multi-node and multi-GPU training on gpu02–gpu07. The `airdream-train` repository includes an agent skill at `skills/airdream-multinode-training/`. You need read access to clone the private repository. [AirDream-Multinode-Training](https://github.com/songgaogy/AirDream-Multinode-Training)
 
 ## 1. Hardware in one table
 
@@ -25,7 +25,7 @@ Read `/etc/cluster/AGENTS_SERVER.md` first. Its rules always apply. This guide e
 | Ceph → scratch, one node | about 620 MB/s bulk. The policy cap is 500 MB/s per node and 500 MB/s per job. |
 | CPU H.264 decode at 224 × 224, per physical core | about 35 samples/s at C = 1 (independent samples), about 135 at C = 4, about 200 at C = 8 |
 | Host producer, whole node, 9 decode workers per NUMA domain | about 1,600 samples/s at C = 1, about 4,900 at C = 4, about 7,300 at C = 8 |
-| Input overhead vs. GPU-only replay (vision model, 2 × 8) | PyTorch 0.3%, JAX 1.3%. Streaming from Ceph 0.25%. |
+| Input overhead vs. GPU-only replay (vision model, 2 × 8) | PyTorch 0.3%, JAX 1.3%. |
 | Scaling from 1 × 8 to 3 × 8 (vision model) | PyTorch 93.6%, JAX 97.4% |
 | 15-min Ceph outage | No training stall. The lookahead refilled about 9 GB in 42 s. |
 | Asynchronous checkpoint every 30 min (3 × 8) | Less than 0.25% throughput cost. Publication takes about 2.5 min. |
@@ -44,14 +44,19 @@ A sample here is a 6-frame `uint8` observation (3 cameras × 2 timesteps, 224 ×
 
 ## 4. Workflow
 
-Install on gpu01:
+On gpu01, clone the repository into your local workspace and create a CLI environment. This example uses the PyTorch CUDA 12.6 build and the dependencies for AirDream data.
 
 ```bash
+git clone git@github.com:songgaogy/AirDream-Multinode-Training.git airdream-train-src
 uv venv ~/venvs/airdream-train --python 3.12
-uv pip install --python ~/venvs/airdream-train/bin/python "/etc/cluster/airdream-train[torch]"   # or [jax]
+source ~/venvs/airdream-train/bin/activate
+uv pip install --index-url https://download.pytorch.org/whl/cu126 'torch==2.11.0'
+uv pip install './airdream-train-src[torch,airdream]'
 ```
 
-Then:
+For JAX, install `jax[cuda12]==0.6.2` and `./airdream-train-src[jax,airdream]` instead. Match the backend and CUDA 12 dependencies in the relocatable environment staged to the compute nodes.
+
+Create and submit a run from gpu01.
 
 ```bash
 airdream-train init myrun --preset airdream-torch    # copies train.py and run.toml
@@ -67,10 +72,16 @@ airdream-train package --environment-prefix <relocatable-env-dir> --publish
 airdream-train submit --version <version> --dry-run  # check the rendered sbatch and the lab-submit command
 airdream-train submit --version <version>
 airdream-train submit --version <version> --resume-latest   # next allocation: resume from the last committed checkpoint
-airdream-train status --job <jobid>                  # SUCCESS, job-status.txt exit_code=0, manifest digests
+airdream-train status --job <jobid> --verify-objects
 ```
 
-For the relocatable environment, use a uv standalone Python with the project dependencies installed into it, or an existing owned `.tar.zst` archive passed with `--environment`. `local` keeps everything in a temporary directory and uses a local folder in place of Ceph. It runs PyTorch on gloo or JAX on CPU host devices.
+For the relocatable environment, use a standalone Python with the project dependencies installed into its prefix, or pass an existing owned `.tar.zst` archive with `--environment`. `local` keeps everything in a temporary directory and uses a local folder in place of Ceph. It runs PyTorch on gloo or JAX on CPU host devices.
+
+### Shared Slurm smoke test
+
+Run `airdream-train init smoke --preset tarsamples-torch`, then enter `smoke`. Set `[data].archive_root` and `[checkpoint].destination` to new directories under `/data/$USER`. Generate the toy archive shards and index with `python make_shards.py`. Run `airdream-train local --updates 2 --checkpoint-every 1`, then copy `shards/*.tar` unchanged into the configured archive root. Run `plan` and `package` as above. Submit with `--updates 2`, verify the final checkpoint using `status --job <jobid> --verify-objects`, and submit again with `--resume-latest --updates 3`. In the second attempt, each node should report update 3 as its first update.
+
+On Dec 1, 2026, PyTorch and JAX HSDP each completed 40 updates with the AirDream fixture on gpu05 and gpu06, two GPUs per node (jobs 41252 and 41253). Both runs reported `NET/IB/GDRDMA`, published generation 40, and verified through `airdream-train status` and Slurm. PyTorch job 41254 restored generation 40 in a fresh allocation and committed generation 42.
 
 Contents of `run.toml` (every example is fully commented):
 
@@ -157,8 +168,8 @@ These apply whether or not you use the package.
 
 - Submit with `lab-submit --kind gpu` from gpu01. `airdream-train submit` does this for you.
 - `--signal=USR1@357` has no `B:` prefix, so the signal reaches the job steps. 357 s covers a final checkpoint publication.
-- Always set `--tmp` explicitly. Size it as: environment + code + `(W + L + S) × largest pack × 1.1` + one checkpoint restore + 5% headroom. `airdream-train plan` computes it.
-- A GPU-class job is cancelled when its GPU average stays below 40% for 30 min. Keep data-only tests in CPU class.
+- Always set `--tmp` explicitly. Include the compressed and expanded environment and code, staged packs and their preparation files, checkpoint restore, caches, output and headroom. `airdream-train plan` estimates scratch from the indexed pack sizes. Packaging checks the actual archives against the budget.
+- After 30 minutes of runtime, a GPU-class job is subject to cancellation when its valid weighted 15-minute GPU average is below 40%. Keep data-only tests in CPU class.
 - A run longer than 3 days is a chain of allocations. Each allocation resumes from the last committed checkpoint with `submit --resume-latest`.
 
 ## 7. Measure before you tune
@@ -182,5 +193,5 @@ These apply whether or not you use the package.
 - [ ] `airdream-train plan` reports no violations.
 - [ ] The first-update log shows GDRDMA on every cross-node channel.
 - [ ] Ceph rates stayed within the caps.
-- [ ] `airdream-train status` shows `SUCCESS`, `exit_code=0` and matching digests, and `sacct` shows `COMPLETED 0:0`.
+- [ ] `airdream-train status --verify-objects` confirms `SUCCESS`, the matching job ID and `exit_code=0` in `job-status.txt`, the node archives, and the committed manifest and checkpoint objects. Check for Slurm `COMPLETED 0:0` promptly using `sacct` or `scontrol show job <jobid>` while the record is available.
 - [ ] A restore into a fresh allocation reached the next optimizer update.

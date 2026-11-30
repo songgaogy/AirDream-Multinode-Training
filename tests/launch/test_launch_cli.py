@@ -74,6 +74,9 @@ def test_submit_dry_run_renders_the_script_and_the_lab_submit_command(tmp_path):
     text = script.read_text()
     assert "#SBATCH --signal=USR1@357" in text and "#SBATCH --mem=720G" in text
     assert not any(token in text for token in ("@SBATCH_DIRECTIVES@", "@GENERATOR@"))
+    # gpu05–gpu07 install Slurm outside the system PATH. Set it before calling scontrol or srun.
+    slurm_path = text.index("export PATH=/opt/slurm-21.08.5/bin:$PATH")
+    assert slurm_path < text.index('scontrol show job -o "$SLURM_JOB_ID"') < text.index('srun --nodes="$nodes"')
 
 
 def test_submit_refuses_a_violating_run_even_for_a_dry_run(tmp_path):

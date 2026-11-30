@@ -280,7 +280,7 @@ class NodeSupervisor:
         topology = NodeTopology.from_sysfs("/", gpu_bdfs=visible_gpu_bdfs(), cpus=grant)
         layout, kind = fit_layout(topology, grant, backend)
         if kind != "design":
-            self.say("the CPU grant is below the design layout; using one core per role")
+            self.say(f"the CPU grant is below the design layout; using the {kind} layout (one core per role)")
         if sum(len(domain.devices) for domain in layout.domains) != gpus:
             raise RuntimeError("the CPU layout does not cover every granted GPU")
         return layout

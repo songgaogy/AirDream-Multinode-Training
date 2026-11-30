@@ -68,6 +68,7 @@ attempt="$project/attempts/$SLURM_JOB_ID"
 printf 'Attempt directory %s\n' "$attempt"
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [[ -x /opt/slurm-21.08.5/bin/srun ]]; then export PATH=/opt/slurm-21.08.5/bin:$PATH; fi  # compute nodes
 unset BASH_ENV ENV PYTHONPATH PYTHONHOME PYTHONUSERBASE PYTHONSTARTUP LD_PRELOAD LD_LIBRARY_PATH VIRTUAL_ENV
 unset HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy
 export SLURM_EXPORT_ENV=ALL PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1

@@ -52,6 +52,10 @@ def test_template_parses_with_the_documented_schema():
 def test_user_is_expanded_in_paths(tmp_path):
     config = _config(tmp_path)
     assert config.destination == Path(f"/data/{account()}/airdream/airdream-torch")
+    assert config.archive_root == Path("/data/AirDream-Dataset")
+    config = _config(tmp_path, **{
+        'archive_root = "/data/AirDream-Dataset"': 'archive_root = "/data/$USER/airdream/packs"',
+    })
     assert config.archive_root == Path(f"/data/{account()}/airdream/packs")
 
 
@@ -71,7 +75,7 @@ def test_user_is_expanded_in_paths(tmp_path):
         ({"node_cap_bps = 500000000": "node_cap_bps = 600000000"}, "per-node limit"),
         ({'destination = "/data/$USER/airdream/airdream-torch"': 'destination = "/data/other/x"'}, "owned project"),
         ({'destination = "/data/$USER/airdream/airdream-torch"': 'destination = "/tmp/x"'}, "owned project"),
-        ({'archive_root = "/data/$USER/airdream/packs"': 'archive_root = "/tmp/packs"'}, "on Ceph"),
+        ({'archive_root = "/data/AirDream-Dataset"': 'archive_root = "/tmp/packs"'}, "on Ceph"),
         ({"signal_lead_s = 357": "signal_lead_s = 90000000"}, "shorter than the time limit"),
     ],
 )
