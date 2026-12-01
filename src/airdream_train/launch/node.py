@@ -370,6 +370,10 @@ class NodeSupervisor:
                                 rate, streams=spec.data["sampler"]["S"], node_rank=self.slot,
                                 worker_cpus=layout.stager, emit=self.emit)
             packs = tuple(index.pack(pack_id) for pack_id in assignment.slots[self.slot])
+            if self.nodes == 1 and not self.local:
+                stack.enter_context(stager)
+                stager.preload(packs)
+                self.say(f"verified all {len(packs)} dataset packs on scratch before training")
             producer = stack.enter_context(NodeProducer(
                 sampler, packs, stager, fmt, ring, DomainPlacement.from_layout(layout), planner_cpus=layout.planner,
                 prep_cpus=layout.prep, ring_depth=config.data.ring_depth))

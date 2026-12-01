@@ -14,7 +14,7 @@ exclusive = true                       # whole nodes (8 GPUs, 152 CPUs) must be 
 cpus_per_task = 152
 mem = "720G"                           # at most 740G, never 0
 tmp = "1000G"                          # local scratch: env + code + packs + checkpoints + caches (see `plan`)
-time = "2-00:00:00"                    # at most 3-00:00:00
+time = "2-00:00:00"                    # up to 3 days on one node or 10 days on >=2 nodes
 signal_lead_s = 357                    # USR1 this long before the limit: drain, commit, publish
 
 [data]

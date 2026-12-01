@@ -131,6 +131,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     for line in config.sbatch_directives():
         print(f"  {line}")
     p95 = None
+    stats = {}
     if config.index_path.is_file():
         index = load_index(config)
         stats = pack_statistics(index)
@@ -146,7 +147,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
         print(f"\nData: no index at {config.index_path} yet (run `airdream-train index`); "
               "scratch sizing assumes 6 GiB packs")
     if slurm.tmp is not None:
-        plan = scratch_plan(config, p95_pack_bytes=p95 or 6 * 1024**3)
+        plan = scratch_plan(config, p95_pack_bytes=p95 or 6 * 1024**3,
+                            total_pack_bytes=stats.get("total_bytes", 0), pack_count=stats.get("packs", 0))
         print("\nScratch per node (env + code + data + checkpoint + caches + 5% headroom <= --tmp):")
         for line in plan.lines():
             print(line)

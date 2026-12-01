@@ -70,7 +70,8 @@ PUBLISHED_JOB_CAP_BPS = 500_000_000
 """Aggregate Ceph cap per job (reads plus checkpoint uploads) published by the administrator."""
 MAX_NODE_BPS = 500_000_000
 MAX_MEMORY_BYTES = 740 * 1024**3
-MAX_TIME_S = 3 * 24 * 3600
+SINGLE_NODE_MAX_TIME_S = 3 * 24 * 3600
+MAX_TIME_S = 10 * 24 * 3600
 MAX_NODES = 6                       # gpu02-gpu07
 FULL_NODE_GPUS, FULL_NODE_CPUS = 8, 152
 DEFAULT_SIGNAL_LEAD_S = 357         # 2 x worst publication p95 + one update + KillWait + margin
@@ -261,7 +262,7 @@ class SlurmSection:
     @property
     def time_s(self) -> int:
         if self.time is None:
-            raise ConfigError("[slurm] time is required (at most 3-00:00:00)")
+            raise ConfigError("[slurm] time is required")
         return parse_slurm_time(self.time, "[slurm] time")
 
 
@@ -533,11 +534,12 @@ class RunConfig:
         elif slurm.tmp_bytes <= 0:
             problems.append("[slurm] tmp must be positive")
         if slurm.time is None:
-            problems.append("[slurm] time is required (at most 3-00:00:00)")
+            problems.append("[slurm] time is required")
         else:
             seconds = slurm.time_s
-            if seconds <= 0 or seconds > MAX_TIME_S:
-                problems.append(f"[slurm] time {slurm.time} must be positive and at most 3 days")
+            limit = SINGLE_NODE_MAX_TIME_S if slurm.nodes == 1 else MAX_TIME_S
+            if seconds <= 0 or seconds > limit:
+                problems.append(f"[slurm] time {slurm.time} must be positive and at most {limit // 86400} days")
             elif slurm.signal_lead_s >= seconds:
                 problems.append("[slurm] signal_lead_s must be shorter than the time limit")
         if slurm.exclusive and (slurm.gpus_per_node != FULL_NODE_GPUS or slurm.cpus_per_task != FULL_NODE_CPUS):
@@ -603,11 +605,15 @@ class RunConfig:
         """Training step memory per node: the grant minus the bootstrap step."""
         return self.slurm.mem_bytes - BOOTSTRAP_MEMORY_BYTES
 
-    def data_budget(self, p95_pack_bytes: int) -> int:
+    def data_budget(self, p95_pack_bytes: int, *, total_pack_bytes: int = 0, pack_count: int = 0) -> int:
         """Scratch ledger bytes for packs and their preparation files."""
         data = self.data
         packs = data.window + data.lookahead + data.streams
         minimum = math.ceil(packs * (p95_pack_bytes * PREPARATION_FACTOR + PREPARATION_FLOOR_BYTES))
+        if self.slurm.nodes == 1:
+            # A single-node allocation must stage every pack before training.
+            preloaded = math.ceil(total_pack_bytes * PREPARATION_FACTOR) + pack_count * PREPARATION_FLOOR_BYTES
+            minimum = max(minimum, preloaded)
         return max(minimum, data.budget or 0)
 
     def sbatch_directives(self) -> list[str]:
@@ -664,12 +670,12 @@ class ScratchPlan:
 
 
 def scratch_plan(config: RunConfig, *, p95_pack_bytes: int, environment_bytes: int | None = None,
-                 code_bytes: int = 0) -> ScratchPlan:
+                 code_bytes: int = 0, total_pack_bytes: int = 0, pack_count: int = 0) -> ScratchPlan:
     """Split ``--tmp`` by the design formula; ``environment_bytes`` counts archive plus expansion."""
     estimated = environment_bytes is None
     environment = 24 * 1024**3 if environment_bytes is None else environment_bytes
     tmp = config.slurm.tmp_bytes
-    data = config.data_budget(p95_pack_bytes)
+    data = config.data_budget(p95_pack_bytes, total_pack_bytes=total_pack_bytes, pack_count=pack_count)
     headroom = math.ceil(tmp * HEADROOM)
     checkpoint = tmp - environment - code_bytes - data - CACHE_BYTES - OUTPUT_BYTES - headroom
     return ScratchPlan(tmp, environment, code_bytes, data, CACHE_BYTES, OUTPUT_BYTES, headroom, checkpoint, estimated)

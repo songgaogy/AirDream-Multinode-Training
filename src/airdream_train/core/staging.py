@@ -20,7 +20,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager
@@ -194,6 +194,7 @@ class PackStager:
         self._active_source_reads = 0
         self._stalled_s = 0.0
         self._closed = False
+        self._preloaded = False
         self._stop = threading.Event()
 
     def __enter__(self) -> Self:
@@ -225,7 +226,7 @@ class PackStager:
         shortage = self._reserved_bytes + size - self.data_budget_bytes
         if shortage <= 0:
             return
-        candidates = sorted(
+        candidates = [] if self._preloaded else sorted(
             (entry for entry in self._entries.values()
              if entry.ready and entry.leased == 0 and entry.exhausted_at is not None),
             key=lambda entry: entry.exhausted_at,
@@ -259,6 +260,8 @@ class PackStager:
                 entry.exhausted_at = None
                 assert entry.future is not None
                 return entry.future
+            if self._preloaded:
+                raise StagingError(f"pack {pack.pack_id!r} was not staged before training")
             self._reserve_bytes(pack.pack_id, pack.size)
             filename = hashlib.sha256(pack.pack_id.encode()).hexdigest() + ".tar"
             entry = _Entry(pack, self.pack_dir / filename)
@@ -272,6 +275,14 @@ class PackStager:
                 raise
             entry.future.add_done_callback(lambda future: self._forget_if_cancelled(entry, future))
             return entry.future
+
+    def preload(self, packs: Iterable[PackInput]) -> None:
+        """Stage the complete input before consumers start and disallow further reads."""
+        futures = [self.submit(pack) for pack in packs]
+        for future in futures:
+            future.result()
+        with self._lock:
+            self._preloaded = True
 
     def reuse_verified(self, pack: PackInput) -> Future[Path] | None:
         """Reactivate a verified local entry without scheduling an archive read."""

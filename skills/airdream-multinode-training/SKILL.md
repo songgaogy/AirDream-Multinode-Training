@@ -32,7 +32,7 @@ Prefer the highest level that fits. Do not copy the library's internals into a p
 
 ## 3. Rules that make it fast (keep them in your own code too)
 
-- **Data never trains from Ceph.** Stage whole packs (1–6 GB TARs) to `$LOCAL_SCRATCH` in one fused pass (16 MiB reads, SHA-256 while copying, fdatasync, rename). Do not wrap already-compressed media in zstd.
+- **Training reads from local scratch.** Stage whole packs (1–6 GB TARs) to `$LOCAL_SCRATCH` in one fused pass (16 MiB reads, SHA-256 while copying, fdatasync, rename). Single-node jobs must stage their full input before training. Multi-node jobs may prefetch archive shards in the background. Pack loose small files into compressed TAR archives on local storage. Store already-compressed media in TAR shards.
 - **Ceph rate:** at most 500 MB/s per node and 500 MB/s per job including checkpoint uploads; halve on p95 latency > 3× quiet baseline, recover 10% per 30 s.
 - **Each node owns a disjoint shard of packs.** No sample crosses nodes; gradient averaging mixes them. Never add `DistributedSampler` or a WebDataset rank splitter on top.
 - **Sliding window `W` + lookahead `L` + cache.** `W=32` for production, `W=8` for throughput tests; `L ≥ 30 min of consumption`; a 15-min Ceph stall must not stall training.
@@ -50,7 +50,7 @@ Prefer the highest level that fits. Do not copy the library's internals into a p
 
 | Item | Value |
 | --- | --- |
-| Production request | `--nodes=N --ntasks-per-node=1 --exclusive --gres=gpu:8 --cpus-per-task=152 --mem=720G --tmp=<sized> --time≤3-00:00:00 --signal=USR1@357` |
+| Production request | `--nodes=N --ntasks-per-node=1 --exclusive --gres=gpu:8 --cpus-per-task=152 --mem=720G --tmp=<sized> --signal=USR1@357`. `--time` is limited to 72 hours on one node and 240 hours on at least two nodes. |
 | Shared test | `--nodes=2 --ntasks-per-node=1 --gres=gpu:2 --cpus-per-task=16 --mem=64G --tmp=96G --time=00:15:00` |
 | `--tmp` | env + code + weights + `(W+L+S) × p95 pack` × 1.1 + checkpoint restore + 5%; always explicit |
 | CPU decode, H.264 224² | ≈35 samples/s per core at C=1, ≈136 at C=4, ≈200 at C=8; producer ≥4,890 samples/s per node at C=4 |
@@ -62,7 +62,7 @@ Full tables with job IDs: `references/measurements.md`. Hardware facts: `referen
 
 ## 5. Verify performance the right way
 
-Measure ceilings first (device replay without per-update sync, host producer into null consumers), then compare paired A-B-B-A blocks of ~15 s, replay vs real input, on the same samples. Exposed input cost `1 − local/replay` < 2% (fail at 5%), throughput ≥ 95% of replay, worst p95 within 3%. A comparison takes 2–4 min of timed work. Run reader-only tests as CPU class. After 30 minutes of runtime, a GPU-class job is subject to cancellation when its valid weighted 15-minute average is below 40%. See `references/testing-protocol.md`.
+Measure ceilings first (device replay without per-update sync, host producer into null consumers), then compare paired A-B-B-A blocks of ~15 s, replay vs real input, on the same samples. Exposed input cost `1 − local/replay` < 2% (fail at 5%), throughput ≥ 95% of replay, worst p95 within 3%. A comparison takes 2–4 min of timed work. Run reader-only tests as CPU class. After 30 minutes of runtime, the valid time-weighted 15-minute GPU average must be above 75% for multi-node GPU-class jobs and at least 40% for single-node GPU-class jobs. See `references/testing-protocol.md`.
 
 ## 6. References
 

@@ -396,6 +396,7 @@ def make_package(
         raise ConfigError(f"{environment} has neither bin/python nor python/bin/python3.12 at its root")
     statistics = pack_statistics(index)
     plan = scratch_plan(config, p95_pack_bytes=statistics["p95_bytes"],
+                        total_pack_bytes=statistics["total_bytes"], pack_count=statistics["packs"],
                         environment_bytes=env.size + env.expanded_bytes,
                         code_bytes=code.size + code_bytes)
     if not plan.fits:

@@ -8,7 +8,7 @@ Read `/etc/cluster/AGENTS_SERVER.md` first. This guide covers multi-node and mul
 
 | Item | Value |
 | --- | --- |
-| Training nodes | gpu02–gpu07, Slurm partition `train`, at most 3 days per allocation |
+| Training nodes | gpu02–gpu07, Slurm partition `train`. Wall time is limited to 72 hours on one node and 240 hours on at least two nodes. |
 | GPUs | 8 × A800-SXM4-40GB per node, NVLink between all 8 |
 | Inter-node network | 8 × 200 Gb/s HDR InfiniBand per node, one rail per GPU, GPUDirect RDMA |
 | Storage network | `bond1`: 2 × 25 GbE, used for Ceph, Slurm and the NCCL bootstrap |
@@ -109,15 +109,17 @@ These apply whether or not you use the package.
 
 1. **Never read training data from Ceph.**
    - Stage whole TAR packs of 1–6 GB to `$LOCAL_SCRATCH` and train from the local copy.
+   - Single-node jobs stage their full input before training. Multi-node jobs may prefetch verified archive shards in the background.
    - Copy and hash in one pass: 16 MiB reads, SHA-256 while copying, fdatasync, rename.
-   - Do not recompress media that is already compressed.
+   - Package loose small files on local storage as `.tar.zst` archives. Store already-compressed media in TAR shards. Small-file and metadata-heavy workloads on Ceph are strictly prohibited.
 2. **Respect the Ceph caps.**
    - At most 500 MB/s per node and 500 MB/s per job, including checkpoint uploads.
    - Halve the rate when the p95 read latency exceeds 3 × the quiet baseline, then raise it back gradually.
 3. **Each node owns a disjoint set of packs.** No sample travels between nodes. Do not add `DistributedSampler` or a WebDataset rank splitter on top of this, because data would be dropped silently.
 4. **Use a sliding window of packs.**
    - Sample from W packs on scratch (W = 32 in production) and stage the next L packs ahead.
-   - L must cover at least 30 min of consumption, so that a Ceph stall does not stall training.
+   - For multi-node background staging, L must cover at least 30 min of consumption so that a Ceph stall does not stall training.
+   - In a single-node job, the sampler draws its full window and lookahead from packs staged before training.
    - Keep exhausted packs as a cache while scratch allows.
 5. **Run the data producer on the CPU, separate from the trainer.**
    - Read each pack's metadata once into memory-mapped arrays.
@@ -163,15 +165,15 @@ These apply whether or not you use the package.
 
 | Use | Request |
 | --- | --- |
-| Production | `--nodes=N --ntasks-per-node=1 --exclusive --gres=gpu:8 --cpus-per-task=152 --mem=720G --tmp=<from plan> --time=<≤3-00:00:00> --signal=USR1@357` |
+| Multi-node production | `--nodes=N --ntasks-per-node=1 --exclusive --gres=gpu:8 --cpus-per-task=152 --mem=720G --tmp=<from plan> --time=<up to 10-00:00:00> --signal=USR1@357`, with `N >= 2` |
 | Shared multi-node test | `--nodes=2 --ntasks-per-node=1 --gres=gpu:2 --cpus-per-task=16 --mem=64G --tmp=96G --time=00:15:00` |
 | Reader-only or staging-only test | CPU class (`lab-submit --kind cpu`) with zero GPUs |
 
 - Submit with `lab-submit --kind gpu` from gpu01. `airdream-train submit` does this for you.
 - `--signal=USR1@357` has no `B:` prefix, so the signal reaches the job steps. 357 s covers a final checkpoint publication.
-- Always set `--tmp` explicitly. Include the compressed and expanded environment and code, staged packs and their preparation files, checkpoint restore, caches, output and headroom. `airdream-train plan` estimates scratch from the indexed pack sizes. Packaging checks the actual archives against the budget.
-- After 30 minutes of runtime, a GPU-class job is subject to cancellation when its valid weighted 15-minute GPU average is below 40%. Keep data-only tests in CPU class.
-- A run longer than 3 days is a chain of allocations. Each allocation resumes from the last committed checkpoint with `submit --resume-latest`.
+- Always set `--tmp` explicitly. Include the compressed and expanded environment and code, staged packs and their preparation files, checkpoint restore, caches, output and headroom. Size a single-node job for the full input. Regenerate any single-node package built before this policy. `airdream-train plan` estimates scratch from the indexed pack sizes. Packaging checks the actual archives against the budget.
+- After 30 minutes of runtime, a multi-node GPU-class job must sustain a valid time-weighted GPU utilization **above 75%** across all allocated GPUs over the trailing 15 minutes. At 75% or lower the job is subject to cancellation. Single-node GPU-class jobs are subject to cancellation below 40% over the same window. Keep data-only tests in CPU class.
+- Chain allocations for runs longer than the applicable wall-time limit. Resume each allocation from the last committed checkpoint with `submit --resume-latest`.
 
 ## 7. Measure before you tune
 

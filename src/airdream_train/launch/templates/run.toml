@@ -16,7 +16,7 @@ exclusive = true                       # required for whole nodes (8 GPUs, 152 C
 cpus_per_task = 152
 mem = "720G"                           # at most 740G; never 0
 tmp = "1000G"                          # REQUIRED local scratch per node (--tmp); `plan` shows the split
-time = "2-00:00:00"                    # REQUIRED, at most 3-00:00:00
+time = "2-00:00:00"                    # REQUIRED, up to 3 days on one node or 10 days on >=2 nodes
 signal_lead_s = 357                    # USR1 (no B:) this many seconds before the limit
 
 [data]
