@@ -94,7 +94,7 @@ rm -- environment.tar.zst code.tar.zst
 [[ $(realpath -e -- code/lib/airdream_train) == "$work/code/lib/airdream_train" ]]
 [[ ! -e "$attempt/STOP_REQUESTED" ]] || exit 124
 
-read -r gpus memory < <(/usr/bin/python3 -I -c '
+resources=$(/usr/bin/python3 -I -c '
 import json
 import sys
 
@@ -104,10 +104,11 @@ assert spec["placement"]["nodes"] == 1
 mb = 1 << 20
 print(spec["placement"]["gpus_per_node"], (spec["budgets"]["memory_bytes"] + mb - 1) // mb)
 ' "$work/run-spec.json")
+read -r gpus memory <<< "$resources"
 [[ $gpus =~ ^[1-8]$ && $memory =~ ^[1-9][0-9]*$ ]]
 [[ $SLURM_MEM_PER_NODE =~ ^[1-9][0-9]*$ ]] && (( memory <= SLURM_MEM_PER_NODE ))
-read -r AIRDREAM_STOP_TOKEN _ < <(head -c 32 /dev/urandom | sha256sum)
-export AIRDREAM_STOP_TOKEN
+token_digest=$(head -c 32 /dev/urandom | sha256sum)
+export AIRDREAM_STOP_TOKEN="${token_digest%% *}"
 port=$((32768 + SLURM_JOB_ID % 28224))
 srun --nodes=1 --ntasks=1 --ntasks-per-node=1 --cpus-per-task="$SLURM_CPUS_PER_TASK" \
     --mem="${memory}M" --gpus-per-task="$gpus" --cpu-bind=cores --exact --overlap --kill-on-bad-exit=1 --chdir=/ \
