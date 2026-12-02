@@ -101,15 +101,19 @@ class CheckpointPublisher:
         rate: RateController,
         *,
         reserve_upload: Callable[[int], AbstractContextManager] | None = None,
+        scratch_only: bool = False,
         emit: EventSink = ignore_event,
     ) -> None:
         self.scratch_root = scratch_path(scratch_root)
         self.destination = Path(destination).resolve()
         if self.destination.is_relative_to(CEPH_ROOT) and reserve_upload is None:
             raise ValueError("Ceph checkpoint publication requires a quota reservation context")
+        if scratch_only:
+            scratch_path(self.destination)
         self.scratch_root.mkdir(parents=True, exist_ok=True)
         self.destination.mkdir(parents=True, exist_ok=True)
         self.rate = rate
+        self.scratch_only = scratch_only
         self._reserve_upload = reserve_upload or (lambda size: nullcontext())
         self._emit = emit
 
@@ -190,7 +194,8 @@ class CheckpointPublisher:
             remaining = expected_size
             while remaining:
                 size = min(READ_BLOCK_BYTES, remaining)
-                self.rate.acquire(size, operation="checkpoint_write" if writing else "checkpoint_read")
+                if not self.scratch_only:
+                    self.rate.acquire(size, operation="checkpoint_write" if writing else "checkpoint_read")
                 block = data.read(size)
                 if not block:
                     raise CheckpointError(f"checkpoint object truncated during read: {source}")
@@ -229,6 +234,14 @@ class CheckpointPublisher:
             size = archive.stat().st_size
             self._emit("checkpoint_compressed", generation=generation, slot=slot, bytes=size,
                        started_epoch=started, finished_epoch=time.time())
+            if self.scratch_only:
+                # The broker copies this closed archive to Ceph. Keep a single
+                # compressed copy on scratch while its receipts are verified.
+                archive.chmod(0o400)
+                digest = self._transfer(archive, size)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.link(archive, target)
+                return CheckpointObject(slot, relative, size, digest)
             with self._reserve_upload(size):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".upload-", delete=False) as partial:
@@ -256,8 +269,9 @@ class CheckpointPublisher:
                    generation=generation, slot=slot, bytes=item.size, sha256=item.sha256)
         return item
 
+    @staticmethod
     def _manifest_data(
-        self, run_id: str, attempt_id: str, generation: int, expected_slots: Iterable[int],
+        run_id: str, attempt_id: str, generation: int, expected_slots: Iterable[int],
         objects: Iterable[CheckpointObject], cursors: Mapping[int, Mapping], config: Mapping,
         generator: str,
     ) -> dict:
@@ -270,7 +284,7 @@ class CheckpointPublisher:
         if set(cursors) != set(slots) or any(not isinstance(cursor, Mapping) for cursor in cursors.values()):
             raise CheckpointError("generation does not contain a cursor for each expected slot")
         for item in items:
-            if item.relative_path != self.object_path(run_id, attempt_id, generation, item.slot):
+            if item.relative_path != CheckpointPublisher.object_path(run_id, attempt_id, generation, item.slot):
                 raise CheckpointError(f"object for slot {item.slot} belongs to a different attempt or generation")
         if not isinstance(generator, str) or not generator:
             raise CheckpointError("checkpoint manifest lacks its generator")
@@ -319,8 +333,17 @@ class CheckpointPublisher:
         self, manifest_path: str | Path, *, expected_sha256: str | None = None, max_bytes: int | None = None,
     ) -> dict:
         """Load a committed manifest and validate its object identities and slot coverage."""
+        return self.read_committed_manifest(self.destination, manifest_path, expected_sha256=expected_sha256,
+                                            max_bytes=max_bytes)
+
+    @classmethod
+    def read_committed_manifest(
+        cls, destination: Path, manifest_path: str | Path, *,
+        expected_sha256: str | None = None, max_bytes: int | None = None,
+    ) -> dict:
+        """Validate a pinned generation without creating a publication context."""
         path = Path(manifest_path).absolute()
-        if not path.is_relative_to(self.destination / "runs") or path.resolve() != path:
+        if not path.is_relative_to(destination / "runs") or path.resolve() != path:
             raise CheckpointError("checkpoint manifest must be inside the publication root")
         with path.open("rb") as stream:
             encoded = stream.read((max_bytes + 1) if max_bytes is not None else -1)
@@ -333,9 +356,11 @@ class CheckpointPublisher:
         data = json.loads(encoded)
         if data.get("version") != MANIFEST_VERSION:
             raise CheckpointError("unsupported checkpoint manifest version")
-        if path != self.manifest_path(data["run_id"], data["generation"]):
+        expected_path = (destination / "runs" / _identifier(data["run_id"])
+                         / "manifests" / f'{_generation_name(data["generation"])}.json')
+        if path != expected_path:
             raise CheckpointError("checkpoint manifest is outside its committed generation path")
-        canonical = self._manifest_data(
+        canonical = cls._manifest_data(
             data["run_id"], data["attempt_id"], data["generation"], data["expected_slots"],
             (CheckpointObject(**item) for item in data["objects"]),
             {int(slot): value for slot, value in data["cursors"].items()}, data["config"],
@@ -397,10 +422,15 @@ class CheckpointPublisher:
             archive = root / "checkpoint.tar.zst"
             for value in manifest["objects"]:
                 item = CheckpointObject(**value)
-                if item.slot in selected:
-                    with archive.open("wb") as output:
-                        self._verify(item, output)
-                    self._extract(archive, extracted / f"slot-{item.slot}")
-                    archive.unlink()
+                if item.slot not in selected:
+                    continue
+                if self.scratch_only:
+                    self._verify(item)
+                    self._extract(self._publication_path(item.relative_path), extracted / f"slot-{item.slot}")
+                    continue
+                with archive.open("wb") as output:
+                    self._verify(item, output)
+                self._extract(archive, extracted / f"slot-{item.slot}")
+                archive.unlink()
             extracted.rename(destination)
         return destination

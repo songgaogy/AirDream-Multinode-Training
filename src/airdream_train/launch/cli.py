@@ -21,10 +21,12 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Sequence
 from importlib import resources
 from pathlib import Path
@@ -46,7 +48,8 @@ def render_sbatch(config: RunConfig) -> str:
     problems = config.violations()
     if problems:
         raise ConfigError("the run violates cluster rules:\n  " + "\n  ".join(problems))
-    template = (_templates() / "job.sbatch").read_text()
+    name = "single-node.sbatch" if config.slurm.nodes == 1 else "job.sbatch"
+    template = (_templates() / name).read_text()
     script = template.replace("@SBATCH_DIRECTIVES@", "\n".join(config.sbatch_directives()))
     return script.replace("@GENERATOR@", generator_tag())
 
@@ -166,9 +169,14 @@ def cmd_plan(args: argparse.Namespace) -> int:
     node_cap = min(caps[1], config.ceph.node_cap_bps)
     print(f"\nCeph: job cap {caps[0] / 1e6:.0f} MB/s, node cap {node_cap / 1e6:.1f} MB/s (staging and checkpoint "
           f"uploads share it), quiet p95 {config.ceph.quiet_p95_ms} ms")
-    if p95:
+    if p95 and slurm.nodes == 1:
+        total = stats["total_bytes"]
+        print(f"  stage all {stats['packs']} packs ({format_bytes(total)}) before training, "
+              f"about {total / node_cap:.0f} s at the node cap")
+    elif p95:
         print(f"  first window: {data.window} packs, about {data.window * p95 / node_cap:.0f} s at the node cap")
-    print(f"Checkpoints: {config.destination}/runs/{config.run.name}, keep {config.checkpoint.keep}; "
+    retention = "durable retention on gpu01" if slurm.nodes == 1 else f"keep {config.checkpoint.keep}"
+    print(f"Checkpoints: {config.destination}/runs/{config.run.name}, {retention}, "
           f"signal USR1 {slurm.signal_lead_s} s before the time limit")
     if problems:
         print("\nRule check FAILED:")
@@ -206,7 +214,7 @@ def cmd_package(args: argparse.Namespace) -> int:
 
 def submit_command(config: RunConfig, *, version: str, script: Path, resume: tuple[str, str] | None = None,
                    updates: int | None = None, dependency: str | None = None,
-                   package_dir: Path | None = None) -> list[str]:
+                   package_dir: Path | None = None, dry_run: bool = False) -> list[str]:
     """The ``lab-submit`` command line of one attempt.
 
     The package receipt comes from ``package_dir`` (a local build directory) or, when it is ``None``,
@@ -215,19 +223,38 @@ def submit_command(config: RunConfig, *, version: str, script: Path, resume: tup
     from .control import read_json
 
     package = config.destination / "packages" / version
-    receipt = read_json((package_dir or package) / "package.json")
+    package_source = package_dir or package
+    receipt = read_json(package_source / "package.json")
     if receipt["run_id"] != config.run.name:
         raise ConfigError(f"package {version} belongs to run {receipt['run_id']!r}")
-    environment = receipt["archives"]["environment.tar.zst"]["path"] or str(package / "environment.tar.zst")
-    return _command(config, version, script, receipt["run_spec_sha256"], environment, resume, updates, dependency)
+    environment = receipt["archives"]["environment.tar.zst"]["path"]
+    stage = None
+    if config.slurm.nodes == 1:
+        from .managed import stage_manifest
+
+        if environment is None or not Path(environment).is_relative_to("/data"):
+            environment = str(package / "environment.tar.zst")
+        stage = script.with_suffix(".stage.json")
+        stage_manifest(config, package, package_source, receipt, environment, resume, stage, dry_run=dry_run)
+    elif environment is None:
+        environment = str(package_source / "environment.tar.zst")
+    return _command(config, version, script, receipt["run_spec_sha256"], environment, resume, updates, dependency, stage)
 
 
 def _command(config: RunConfig, version: str, script: Path, spec_sha: str, environment: str,
-             resume: tuple[str, str] | None, updates: int | None, dependency: str | None) -> list[str]:
-    command = ["lab-submit", "--kind", "gpu", "--", "--parsable"]
+             resume: tuple[str, str] | None, updates: int | None, dependency: str | None,
+             stage: Path | None = None) -> list[str]:
+    command = ["lab-submit", "--kind", "gpu"]
+    if config.slurm.nodes == 1:
+        command += ["--stage-manifest", str(stage) if stage else "<STAGE_MANIFEST from package>"]
+    command += ["--", "--parsable"]
+    if config.slurm.nodes == 1:
+        command.extend(line.removeprefix("#SBATCH ") for line in config.sbatch_directives())
     if dependency:
         command.append(f"--dependency={dependency}")
-    command += [str(script), str(config.destination), version, spec_sha, "--environment", environment]
+    command += [str(script), str(config.destination), version, spec_sha]
+    if config.slurm.nodes != 1:
+        command += ["--environment", environment]
     if resume is not None:
         command += ["--resume", *resume]
     if updates is not None:
@@ -240,10 +267,13 @@ def cmd_submit(args: argparse.Namespace) -> int:
     from .local import latest_manifest
 
     config = _config(args)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.version):
+        raise ConfigError("invalid package version")
     script_text = render_sbatch(config)
     scripts = config.root / ".airdream-build" / "sbatch"
     scripts.mkdir(parents=True, exist_ok=True)
-    script = scripts / f"{args.version}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.sbatch"
+    suffix = uuid.uuid4().hex[:12]
+    script = scripts / f"{args.version}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{suffix}.sbatch"
     script.write_text(script_text)
     resume = None
     if args.resume_latest:
@@ -262,12 +292,13 @@ def cmd_submit(args: argparse.Namespace) -> int:
     else:
         command = submit_command(config, version=args.version, script=script, resume=resume,
                                  updates=args.updates, dependency=args.dependency,
-                                 package_dir=local if args.dry_run else None)
+                                 package_dir=local if args.dry_run else None, dry_run=args.dry_run)
     print("rendered", script)
     print(" ".join(command))
     if args.dry_run:
         return 0
-    (config.destination / "logs").mkdir(parents=True, exist_ok=True)
+    if config.slurm.nodes != 1:
+        (config.destination / "logs").mkdir(parents=True, exist_ok=True)
     environment = {key: value for key, value in os.environ.items() if key not in ("BASH_ENV", "ENV")}
     result = subprocess.run(command, env=environment, capture_output=True, text=True, check=False)
     sys.stdout.write(result.stdout)

@@ -422,6 +422,8 @@ def make_package(
                     "cache_bytes": CACHE_BYTES, "output_bytes": OUTPUT_BYTES},
         "destination": str(config.destination), "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if config.slurm.nodes == 1:
+        receipt["managed_single_node"] = 1
     write_json(output / "package.json", receipt)
     return read_json(output / "package.json")
 
@@ -441,8 +443,8 @@ def _copy_paced(source: Path, target: Path, pacer: RateController) -> str:
 def publish_package(build: Path, destination: Path, *, rate_bps: int = 500_000_000) -> Path:
     """Copy a verified local package to ``<destination>/packages/<version>`` atomically.
 
-    The environment is copied only when it was built into the package; an owned archive already
-    on Ceph stays where it is and is referenced from ``package.json``.
+    Copy the embedded environment or a local archive for a managed job into the package.
+    An authorized archive already on Ceph is referenced from ``package.json``.
     """
     from ..core.quota import ceph_upload_reservation
 
@@ -452,13 +454,17 @@ def publish_package(build: Path, destination: Path, *, rate_bps: int = 500_000_0
     target = packages / version
     if target.exists():
         raise FileExistsError(target)
-    names = ["code.tar.zst", "run-spec.json", "package.json"]
-    if receipt["archives"]["environment.tar.zst"]["path"] is None:
-        names.insert(0, "environment.tar.zst")
+    sources = {name: build / name for name in ("code.tar.zst", "run-spec.json", "package.json")}
+    environment = receipt["archives"]["environment.tar.zst"]
+    external = Path(environment["path"]) if environment["path"] is not None else None
+    copy_external = (receipt.get("managed_single_node") == 1 and external is not None
+                     and not external.is_relative_to("/data"))
+    if external is None or copy_external:
+        sources["environment.tar.zst"] = external or build / "environment.tar.zst"
     expected = {"code.tar.zst": receipt["archives"]["code.tar.zst"]["sha256"],
                 "environment.tar.zst": receipt["archives"]["environment.tar.zst"]["sha256"],
                 "run-spec.json": receipt["run_spec_sha256"]}
-    total = sum((build / name).stat().st_size for name in names)
+    total = sum(source.stat().st_size for source in sources.values())
     packages.mkdir(parents=True, exist_ok=True)
     (destination / "logs").mkdir(exist_ok=True)
     (destination / "attempts").mkdir(exist_ok=True)
@@ -468,8 +474,12 @@ def publish_package(build: Path, destination: Path, *, rate_bps: int = 500_000_0
     try:
         context = reserve(total) if reserve is not None else nullcontext()
         with context:
-            for name in names:
-                digest = _copy_paced(build / name, partial / name, pacer)
+            for name, source in sources.items():
+                if name == "package.json" and copy_external:
+                    environment["path"] = None
+                    write_json(partial / name, receipt)
+                    continue
+                digest = _copy_paced(source, partial / name, pacer)
                 if name in expected and digest != expected[name]:
                     raise RuntimeError(f"{name} changed while publishing")
             fd = os.open(partial, os.O_RDONLY | os.O_DIRECTORY)

@@ -151,6 +151,7 @@ class PackStager:
         node: str | None = None,
         worker_cpus: Sequence[int] | None = None,
         emit: EventSink = ignore_event,
+        preverified: bool = False,
     ) -> None:
         if type(data_budget_bytes) is not int or data_budget_bytes <= 0:
             raise ValueError("data budget must be a positive integer byte count")
@@ -163,7 +164,8 @@ class PackStager:
             raise ValueError("source_root must be a directory")
         self.pack_dir = scratch_path(scratch_root) / "packs"
         self.pack_dir.parent.mkdir(parents=True, exist_ok=True)
-        self.pack_dir.mkdir(mode=0o700)
+        self.pack_dir.mkdir(mode=0o700, exist_ok=preverified)
+        self._accept_preverified = preverified
         self.partial_dir = self.pack_dir / ".partial"
         self.partial_dir.mkdir(mode=0o700)
         self.data_budget_bytes = data_budget_bytes
@@ -260,11 +262,10 @@ class PackStager:
                 entry.exhausted_at = None
                 assert entry.future is not None
                 return entry.future
-            if self._preloaded:
+            if self._preloaded or self._accept_preverified:
                 raise StagingError(f"pack {pack.pack_id!r} was not staged before training")
             self._reserve_bytes(pack.pack_id, pack.size)
-            filename = hashlib.sha256(pack.pack_id.encode()).hexdigest() + ".tar"
-            entry = _Entry(pack, self.pack_dir / filename)
+            entry = _Entry(pack, self.pack_dir / self.pack_filename(pack.pack_id))
             self._entries[pack.pack_id] = entry
             self._reserved_bytes += pack.size
             self._peak_reserved_bytes = max(self._peak_reserved_bytes, self._reserved_bytes)
@@ -282,6 +283,44 @@ class PackStager:
         for future in futures:
             future.result()
         with self._lock:
+            self._preloaded = True
+
+    @staticmethod
+    def pack_filename(pack_id: str) -> str:
+        return hashlib.sha256(pack_id.encode()).hexdigest() + ".tar"
+
+    def use_preverified(self, packs: Iterable[PackInput]) -> None:
+        """Adopt the exact local files previously verified by the allocation broker."""
+        with self._lock:
+            if not self._accept_preverified or self._preloaded or self._closed:
+                raise StagingError("this stager is not accepting managed inputs")
+            entries: dict[str, _Entry] = {}
+            total = 0
+            for row in packs:
+                pack = PackInput(row.pack_id, row.relative_path, row.size, row.sha256)
+                path = self.pack_dir / self.pack_filename(pack.pack_id)
+                info = path.lstat()
+                if path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_size != pack.size:
+                    raise StagingError(f"managed input has wrong type or size: {pack.pack_id!r}")
+                digest = hashlib.sha256()
+                try:
+                    with path.open("rb", buffering=0) as stream:
+                        while block := stream.read(READ_BLOCK_BYTES):
+                            digest.update(block)
+                        after = os.fstat(stream.fileno())
+                except OSError as error:
+                    raise StagingError(f"managed input cannot be read: {pack.pack_id!r}") from error
+                if after.st_size != pack.size or digest.hexdigest() != pack.sha256:
+                    raise StagingError(f"managed input failed its pinned digest: {pack.pack_id!r}")
+                if pack.pack_id in entries:
+                    raise StagingError(f"duplicate managed input: {pack.pack_id!r}")
+                ready: Future[Path] = Future()
+                ready.set_result(path)
+                entries[pack.pack_id] = _Entry(pack, path, future=ready, ready=True)
+                total += pack.size
+            self._reserve_bytes("managed inputs", total)
+            self._entries = entries
+            self._reserved_bytes = self._peak_reserved_bytes = total
             self._preloaded = True
 
     def reuse_verified(self, pack: PackInput) -> Future[Path] | None:

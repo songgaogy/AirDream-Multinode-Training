@@ -618,7 +618,7 @@ class RunConfig:
 
     def sbatch_directives(self) -> list[str]:
         """``#SBATCH`` lines of the rendered batch script (signal without ``B:``)."""
-        slurm, logs = self.slurm, self.destination / "logs"
+        slurm = self.slurm
         lines = [
             f"--job-name={self.run.name}",
             "--partition=train",
@@ -633,7 +633,12 @@ class RunConfig:
         ]
         if slurm.exclusive:
             lines.append("--exclusive")
-        lines += ["--no-requeue", "--export=NONE", "--chdir=/", f"--output={logs}/%j.out", f"--error={logs}/%j.err"]
+        if slurm.nodes == 1:
+            lines += ["--ntasks=1", "--no-requeue", "--export=ALL", "--chdir=/",
+                      "--output=/scratch/jobs/%j/slurm.out", "--error=/scratch/jobs/%j/slurm.err"]
+        else:
+            logs = self.destination / "logs"
+            lines += ["--no-requeue", "--export=NONE", "--chdir=/", f"--output={logs}/%j.out", f"--error={logs}/%j.err"]
         return [f"#SBATCH {line}" for line in lines]
 
 

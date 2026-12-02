@@ -48,6 +48,7 @@ from ..core.stop import StopServer, StopState, agree_stop
 from ..core.telemetry import JsonlTelemetry
 from ..core.topology import CpuLayout, Gpu, NodeTopology, compute_layout, cpu_list
 from .control import ControlChannel, read_json, wait_json, write_json
+from .managed import publish as managed_publish
 from .package import load_code_inputs, resume_key
 
 __all__ = ["COMPACT_ROLES", "NodeSupervisor", "WorkerFailed", "check_rendezvous", "fit_layout", "local_layout", "main"]
@@ -193,6 +194,13 @@ class NodeSupervisor:
         self._last_marker_check = 0.0
         self._stop_state: StopState | None = None
         self._selector: selectors.BaseSelector | None = None
+        self._managed = False
+        self._durable_destination: Path | None = None
+
+    @property
+    def single_node_isolated(self) -> bool:
+        """Whether this is a Slurm single-node run using scratch-only controls."""
+        return self._managed
 
     # ------------------------------------------------------------------ logging
 
@@ -266,7 +274,14 @@ class NodeSupervisor:
             raise RuntimeError("the Slurm CPU grant is smaller than the pinned budget")
         if int(os.environ.get("SLURM_MEM_PER_NODE", "0")) * 2**20 < budgets["memory_bytes"]:
             raise RuntimeError("the Slurm memory grant is smaller than the pinned budget")
-        if not self.attempt.is_relative_to(CEPH_ROOT):
+        if nodes == 1:
+            if self.attempt != scratch_path(self.attempt) or self.attempt != self.work / "attempt":
+                raise ValueError("single-node attempt controls must be under allocation scratch")
+            self._durable_destination = Path(spec.data["checkpoint_destination"])
+            if not self._durable_destination.is_relative_to(CEPH_ROOT):
+                raise ValueError("the declared checkpoint destination must be on Ceph")
+            self._managed = True
+        elif not self.attempt.is_relative_to(CEPH_ROOT):
             raise RuntimeError("the attempt directory must be on Ceph")
         return nodes, slot, gpus
 
@@ -293,6 +308,10 @@ class NodeSupervisor:
         return ceph_upload_reservation(destination, self.attempt_id, self.slot)
 
     def _restore(self, spec: RunSpec, publisher: CheckpointPublisher, backend: str) -> tuple[Cursor | None, Path | None]:
+        if self.single_node_isolated and self.resume is not None:
+            resume_path = Path(self.resume)
+            if not resume_path.is_relative_to(publisher.destination / "runs") or resume_path.resolve() != resume_path:
+                raise ValueError("single-node resume manifests must be staged in the local publication tree")
         latest = publisher.latest_manifest(spec.run_id)
         if self.resume is None:
             if latest is not None:
@@ -350,8 +369,16 @@ class NodeSupervisor:
                      f"{self.nodes} x {gpus} devices; Ceph caps job {rate.job_cap:.0f} B/s, node {rate.node_cap:.0f} B/s")
             index, assignment = load_code_inputs(self.code, spec)
             destination = Path(spec.data["checkpoint_destination"])
-            publisher = CheckpointPublisher(self.work / "publish", destination, rate,
-                                            reserve_upload=self._reservation(destination), emit=self.emit)
+            # Single-node training owns a scratch-local publication tree.  A
+            # completed object and manifest are mirrored to the durable
+            # project only after local commit through the controlled bridge.
+            publisher_destination = self.work / "published" if self.single_node_isolated else destination
+            publisher = CheckpointPublisher(
+                self.work / "publish", publisher_destination, rate,
+                reserve_upload=None if self.single_node_isolated else self._reservation(destination),
+                scratch_only=self.single_node_isolated,
+                emit=self.emit,
+            )
             if self.slot == 0:
                 stack.enter_context(publisher.publication(spec.run_id))
                 if not self.local:
@@ -366,14 +393,15 @@ class NodeSupervisor:
             units = spec.data["sampler"]["units"] // gpus
             ring = DeviceRingFormat(fmt.schema(), spec.data["update"]["accumulation"], units,
                                     spec.data["update"]["microbatch"])
-            stager = PackStager(spec.data["data"]["archive_root"], self.work, spec.data["budgets"]["pack_bytes"],
+            source = self.work if self.single_node_isolated else spec.data["data"]["archive_root"]
+            stager = PackStager(source, self.work, spec.data["budgets"]["pack_bytes"],
                                 rate, streams=spec.data["sampler"]["S"], node_rank=self.slot,
-                                worker_cpus=layout.stager, emit=self.emit)
+                                worker_cpus=layout.stager, emit=self.emit, preverified=self.single_node_isolated)
             packs = tuple(index.pack(pack_id) for pack_id in assignment.slots[self.slot])
-            if self.nodes == 1 and not self.local:
+            if self.single_node_isolated:
                 stack.enter_context(stager)
-                stager.preload(packs)
-                self.say(f"verified all {len(packs)} dataset packs on scratch before training")
+                stager.use_preverified(packs)
+                self.say(f"loaded all {len(packs)} preverified dataset packs from scratch")
             producer = stack.enter_context(NodeProducer(
                 sampler, packs, stager, fmt, ring, DomainPlacement.from_layout(layout), planner_cpus=layout.planner,
                 prep_cpus=layout.prep, ring_depth=config.data.ring_depth))
@@ -385,7 +413,7 @@ class NodeSupervisor:
             token = os.environ.get(TOKEN_ENV, "")
             if not token:
                 raise RuntimeError(f"{TOKEN_ENV} must carry the launch-private stop token")
-            address = "127.0.0.1" if self.local else interface_address("bond1")
+            address = "127.0.0.1" if self.local or self.single_node_isolated else interface_address("bond1")
             server = stack.enter_context(StopServer((address, 0), stop_state, token))
             write_json(self.attempt / f"stop-{self.slot}.json", {"job_id": self.attempt_id, "slot": self.slot,
                                                                  "address": server.address[0],
@@ -461,7 +489,7 @@ class NodeSupervisor:
                 environment.update(
                     RANK=str(rank), LOCAL_RANK=str(local_rank), WORLD_SIZE=str(self.nodes * gpus),
                     LOCAL_WORLD_SIZE=str(gpus), MASTER_ADDR=self.coordinator, MASTER_PORT=str(self.port),
-                    GLOO_SOCKET_IFNAME="lo" if self.local else "bond1",
+                    GLOO_SOCKET_IFNAME="lo" if self.local or self.single_node_isolated else "bond1",
                     NCCL_DEBUG_FILE=str(self.output / f"nccl-rank-{rank}.log"))
                 document["nccl_log"] = str(self.output / f"nccl-rank-{rank}.log")
             else:
@@ -574,6 +602,11 @@ class NodeSupervisor:
         if event == "ready":
             worker.ready = True
             if all(item.ready for item in self.workers):
+                if self.single_node_isolated and self.resume is not None:
+                    # Workers report ready only after materializing the restored state.
+                    if spec.data["backend"] == "torch":
+                        shutil.rmtree(self.work / "restored-torch")
+                    shutil.rmtree(self.work / "restored")
                 self.say(f"workers ready; first update {self.first_update}")
                 self.emit("workers_ready")
         elif event == "first_update":
@@ -674,10 +707,21 @@ class NodeSupervisor:
                 cursors={slot: row["cursor"] for slot, row in peers.items()},
                 config={"run_spec_sha256": spec.digest, "resume_key": resume_key(spec),
                         "backend": spec.data["backend"], "parallel": spec.data["parallel"], "update": update})
-            pin = {"path": str(manifest), "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            path = manifest
+            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            if self.single_node_isolated:
+                assert self._durable_destination is not None
+                run_root = Path("runs") / spec.run_id
+                item_path = publisher.destination / item.relative_path
+                managed_publish(item_path, "checkpoint", str(Path(item.relative_path).relative_to(run_root)),
+                                sha256=item.sha256)
+                relative = manifest.relative_to(publisher.destination)
+                managed_publish(manifest, "checkpoint", str(relative.relative_to(run_root)), control=True, sha256=digest)
+                path = self._durable_destination / relative
+            pin = {"path": str(path), "sha256": digest,
                    "generation": update, "job_id": self.attempt_id}
             write_json(done, pin)
-            self._prune(publisher, spec.run_id, config.checkpoint.keep)
+            self._prune(publisher, spec.run_id, 1 if self.single_node_isolated else config.checkpoint.keep)
         receipt = wait_json(done, PEER_TIMEOUT_S, check=self._check_closing)
         if receipt["generation"] != update or receipt["job_id"] != self.attempt_id:
             raise RuntimeError("the generation receipt names another update or attempt")
@@ -728,7 +772,8 @@ class NodeSupervisor:
         last_update = last.pop()
         if self.receipt is None or self.receipt["generation"] != last_update:
             raise RuntimeError("the final update has no committed generation")
-        manifest_path = Path(self.receipt["path"])
+        manifest_path = (publisher.manifest_path(spec.run_id, self.receipt["generation"])
+                         if self.single_node_isolated else Path(self.receipt["path"]))
         manifest = publisher.read_manifest(manifest_path, expected_sha256=self.receipt["sha256"], max_bytes=1 << 20)
         if (manifest["run_id"] != identity.run_id or manifest["attempt_id"] != identity.attempt_id
                 or manifest["expected_slots"] != list(range(self.nodes))
@@ -746,7 +791,8 @@ class NodeSupervisor:
 
     def _publish_node(self, status: int) -> None:
         """Archive the output directory to ``<attempt>/node-<slot>.tar.zst`` with a ready receipt."""
-        if not self.attempt.is_dir():
+        if not self.attempt.is_dir() or (not self.local and not self.single_node_isolated
+                                         and not self.attempt.is_relative_to(CEPH_ROOT)):
             return
         job = self.attempt_id
         (self.output / "job-status.txt").write_text(f"job_id={job}\nnode_rank={self.slot}\nexit_code={status}\n")
@@ -756,6 +802,18 @@ class NodeSupervisor:
         archive = self.work / name
         CheckpointPublisher._compress(self.output, archive)
         size = archive.stat().st_size
+
+        if self.single_node_isolated:
+            result = managed_publish(archive, "attempt", name)
+            ready = self.attempt / f"node-{self.slot}.ready"
+            ready.write_text(
+                f"{self.attempt_id} {self.slot} {result['size']} {result['sha256']}\n",
+                encoding="ascii",
+            )
+            managed_publish(ready, "attempt", ready.name, control=True)
+            self.emit("node_output_published", path=result["destination"], bytes=result["size"], sha256=result["sha256"])
+            return
+
         partial = self.attempt / f".{name}.partial"
         ready = self.attempt / f"node-{self.slot}.ready"
         if partial.exists() or ready.exists() or (self.attempt / name).exists():

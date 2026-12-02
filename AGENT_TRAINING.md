@@ -79,6 +79,20 @@ For the relocatable environment, use a standalone Python with the project depend
 
 ### Shared Slurm smoke test
 
+For a single-node Slurm job under the managed storage policy, build and
+publish the package with the current client and retain its gpu01 run index.
+`airdream-train submit` registers the entire package, its assigned data packs
+and a specific committed checkpoint when resuming. The allocation stages and
+verifies these files before user code starts. Use `lab-scratch <JobID> ls` or
+`lab-scratch <JobID> tail <path> --follow` on gpu01 while the allocation is
+running. Write TensorBoard events under `$OUTPUT_DIR` so they are included in
+the node archive. Weights & Biases defaults to offline recording there.
+Single-node checkpoints retain their existing format. The broker publishes
+completed generations and the final result. The supervisor keeps the latest
+checkpoint on scratch. Manage durable retention from gpu01 for managed runs.
+The launcher's `[checkpoint] keep` continues to apply to local and multi-node
+runs. Managed GPU images need `zstd`, `nvidia-smi` and the cluster NCCL profile.
+
 Run `airdream-train init smoke --preset tarsamples-torch`, then enter `smoke`. Set `[data].archive_root` and `[checkpoint].destination` to new directories under `/data/$USER`. Generate the toy archive shards and index with `python make_shards.py`. Run `airdream-train local --updates 2 --checkpoint-every 1`, then copy `shards/*.tar` unchanged into the configured archive root. Run `plan` and `package` as above. Submit with `--updates 2`, verify the final checkpoint using `status --job <jobid> --verify-objects`, and submit again with `--resume-latest --updates 3`. In the second attempt, each node should report update 3 as its first update.
 
 On Dec 1, 2026, PyTorch and JAX HSDP each completed 40 updates with the AirDream fixture on gpu05 and gpu06, two GPUs per node (jobs 41252 and 41253). Both runs reported `NET/IB/GDRDMA`, published generation 40, and verified through `airdream-train status` and Slurm. PyTorch job 41254 restored generation 40 in a fresh allocation and committed generation 42. Job 41256 resumed from generation 42 and committed generation 44 in 47 s of wall time.
