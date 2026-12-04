@@ -152,12 +152,19 @@ from airdream_train.core.quota import ceph_upload_reservation
 
 publisher = CheckpointPublisher(scratch + "/publish", "/data/$USER/myrun", rate,
                                 reserve_upload=ceph_upload_reservation("/data/$USER/myrun", attempt_id, slot))
-obj = publisher.upload(run_id, attempt_id, generation, slot, scratch + f"/ckpt/{generation}")
+obj = publisher.upload(run_id, attempt_id, generation, slot, scratch + f"/ckpt/{generation}",
+                       verify_on_commit=True)
 # coordinator, after collecting every node's obj and cursor:
 publisher.commit(run_id, attempt_id, generation, expected_slots=range(N), objects=objs,
                  cursors=cursors, config=config)
 latest = publisher.latest_manifest(run_id)        # resume from committed generations only
 ```
+
+With `verify_on_commit=True`, the coordinator reads back and checks each archive
+once before committing the manifest. Publish periodic checkpoints in the background
+while training continues. During a planned stop, wait for the final manifest before
+exiting. Slurm utilization cancellation sends `SIGTERM` and can interrupt publication,
+so resume from the latest committed generation after a cancellation.
 
 Other primitives:
 - `core.supervisor.supervise`: a per-node process tree that owns signals and fails fast.

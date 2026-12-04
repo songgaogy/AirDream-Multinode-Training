@@ -83,9 +83,10 @@ def test_verified_multi_slot_publication_and_restore(publisher, tmp_path):
     assert publisher.read_manifest(manifest)["attempt_id"] == "attempt-a"
 
 
-def test_partial_or_corrupt_generations_cannot_be_committed(publisher, tmp_path):
+@pytest.mark.parametrize("verify_on_commit", [False, True])
+def test_partial_or_corrupt_generations_cannot_be_committed(publisher, tmp_path, verify_on_commit):
     source, cursor = checkpoint(tmp_path, 0)
-    item = publisher.upload("run", "attempt-a", 7, 0, source)
+    item = publisher.upload("run", "attempt-a", 7, 0, source, verify_on_commit=verify_on_commit)
     with pytest.raises(CheckpointError, match="one object for each expected slot"):
         publisher.commit("run", "attempt-a", 7, expected_slots=[0, 1], objects=[item],
                          cursors={0: cursor, 1: {}}, config={})
@@ -147,7 +148,8 @@ def test_quota_refusal_and_failed_readback_leave_no_eligible_objects(publisher, 
     assert not tuple(publisher.destination.rglob("*.json"))
 
 
-def test_upload_verification_commit_and_restore_obey_the_same_rate(tmp_path):
+@pytest.mark.parametrize("verify_on_commit", [False, True])
+def test_upload_verification_commit_and_restore_obey_the_same_rate(tmp_path, verify_on_commit):
     now = 0.0
 
     def clock():
@@ -160,14 +162,15 @@ def test_upload_verification_commit_and_restore_obey_the_same_rate(tmp_path):
     rate = RateController(3, 6_000_000, capacity_source="synthetic local fixture", clock=clock, sleep=sleep)
     publisher = CheckpointPublisher(tmp_path / "scratch", tmp_path / "durable", rate)
     source, cursor = checkpoint(tmp_path, 0)
-    item = publisher.upload("run", "attempt", 7, 0, source)
-    assert now == pytest.approx((2 * item.size) / rate.node_cap)
+    item = publisher.upload("run", "attempt", 7, 0, source, verify_on_commit=verify_on_commit)
+    upload_bytes = item.size if verify_on_commit else 2 * item.size
+    assert now == pytest.approx(upload_bytes / rate.node_cap)
     manifest = publisher.commit("run", "attempt", 7, expected_slots=[0], objects=[item],
                                 cursors={0: cursor}, config={})
     manifest_bytes = manifest.stat().st_size
-    assert now == pytest.approx((3 * item.size + manifest_bytes) / rate.node_cap)
+    assert now == pytest.approx((upload_bytes + item.size + manifest_bytes) / rate.node_cap)
     publisher.restore(manifest, tmp_path / "restore")
-    assert now == pytest.approx((4 * item.size + manifest_bytes) / rate.node_cap)
+    assert now == pytest.approx((upload_bytes + 2 * item.size + manifest_bytes) / rate.node_cap)
 
 
 def test_ceph_destinations_require_a_quota_reservation(tmp_path, monkeypatch):

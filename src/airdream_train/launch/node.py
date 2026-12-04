@@ -692,7 +692,8 @@ class NodeSupervisor:
         if raw >= spec.data["budgets"]["checkpoint_bytes"]:
             raise ValueError(f"backend state ({raw} bytes) exceeds the pinned scratch checkpoint budget")
         started = time.monotonic()
-        item = publisher.upload(spec.run_id, self.attempt_id, update, self.slot, directory)
+        item = publisher.upload(spec.run_id, self.attempt_id, update, self.slot, directory,
+                                verify_on_commit=self.nodes > 1)
         write_json(self.attempt / f"checkpoint-{update}-slot-{self.slot}.json",
                    {"object": asdict(item), "cursor": generation.cursor.to_dict()})
         done = self.attempt / f"checkpoint-{update}.json"
@@ -779,7 +780,7 @@ class NodeSupervisor:
                 or manifest["expected_slots"] != list(range(self.nodes))
                 or manifest["config"].get("run_spec_sha256") != identity.run_spec_sha256):
             raise ValueError("the final manifest identifies another run, attempt or specification")
-        publisher._verify(CheckpointObject(**manifest["objects"][self.slot]))
+        # The coordinator verified every object before committing this exact manifest.
         write_json(self.output / "run.json", {
             "run_id": spec.run_id, "run_spec_sha256": spec.digest, "slot": self.slot, "attempt": self.attempt_id,
             "first_update": self.first_update, "last_update": last_update, "stop_update": self.stop_update,

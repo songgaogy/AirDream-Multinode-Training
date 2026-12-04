@@ -4,9 +4,9 @@
 
 Each node compresses its completed backend checkpoint directory on scratch
 (``tar | zstd``), uploads it to an immutable attempt-specific object under the
-shared rate cap, and verifies the object by reading it back. The coordinator
-then writes the generation manifest (objects, digests, cursors, configuration)
-under a temporary name and links it into place; only then is the generation committed.
+shared rate cap, and records its size and digest. The coordinator verifies all
+objects by readback, writes the generation manifest under a temporary name,
+and links it into place to commit the generation.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ def _generation_name(generation: int) -> str:
 
 @dataclass(frozen=True)
 class CheckpointObject:
-    """One verified per-slot archive inside the publication root."""
+    """The identity, size and digest of one per-slot checkpoint archive."""
 
     slot: int
     relative_path: str
@@ -218,8 +218,13 @@ class CheckpointPublisher:
 
     def upload(
         self, run_id: str, attempt_id: str, generation: int, slot: int, checkpoint_dir: str | Path,
+        *, verify_on_commit: bool = False,
     ) -> CheckpointObject:
-        """Compress, upload to an attempt-specific object and verify it by readback."""
+        """Compress, upload to an attempt-specific object and verify it by readback.
+
+        Use ``verify_on_commit`` if the caller passes the uploaded object to
+        :meth:`commit` for verification before treating it as durable.
+        """
         relative = self.object_path(run_id, attempt_id, generation, slot)
         target = self._publication_path(relative)
         if os.path.lexists(target):
@@ -257,7 +262,8 @@ class CheckpointPublisher:
                         os.link(temporary, target)
                         linked = True
                         item = CheckpointObject(slot, relative, size, digest)
-                        self._verify(item)
+                        if not verify_on_commit:
+                            self._verify(item)
                         _sync_directory(target.parent)
                     except BaseException:
                         if linked:
@@ -265,8 +271,9 @@ class CheckpointPublisher:
                         raise
                     finally:
                         temporary.unlink(missing_ok=True)
-        self._emit("checkpoint_object_verified", run_id=run_id, attempt_id=attempt_id,
-                   generation=generation, slot=slot, bytes=item.size, sha256=item.sha256)
+        if not verify_on_commit:
+            self._emit("checkpoint_object_verified", run_id=run_id, attempt_id=attempt_id,
+                       generation=generation, slot=slot, bytes=item.size, sha256=item.sha256)
         return item
 
     @staticmethod
